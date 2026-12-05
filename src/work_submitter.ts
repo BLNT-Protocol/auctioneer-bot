@@ -1,4 +1,4 @@
-import { ContractError, ContractErrorType, PoolContractV2 } from '@blend-capital/blend-sdk';
+import { ContractError, ContractErrorType, PoolContractV2 } from '@blnt-protocol/blnt-sdk';
 import { APP_CONFIG } from './utils/config.js';
 import { AuctionType } from './utils/db.js';
 import { serializeError, stringify } from './utils/json.js';

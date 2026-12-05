@@ -6,7 +6,7 @@ import {
   Request,
   RequestType,
   ScaledAuction,
-} from '@blend-capital/blend-sdk';
+} from '@blnt-protocol/blnt-sdk';
 import { Address, Keypair, nativeToScVal, xdr } from '@stellar/stellar-sdk';
 import { AuctionFill, calculateAuctionFill } from '../src/auction';
 import {
@@ -581,16 +581,17 @@ describe('BidderSubmitter', () => {
         mockDb
       );
       expect(mockedSorobanHelper.submitTransaction).toHaveBeenCalledTimes(1);
-      const submitOp = xdr.Operation.fromXDR(
-        mockedSorobanHelper.submitTransaction.mock.calls[0][0],
-        'base64'
-      )
-        .body()
-        .invokeHostFunctionOp()
-        .hostFunction()
-        .invokeContract();
-      expect(submitOp.functionName().toString()).toEqual('submit');
-      expect(Address.fromScAddress(submitOp.contractAddress()).toString()).toEqual(mockPool.id);
+      const body = xdr.expectUnionVariant(
+        xdr.Operation.fromXDR(mockedSorobanHelper.submitTransaction.mock.calls[0][0], 'base64')
+          .body,
+        'invokeHostFunction'
+      );
+      const submitOp = xdr.expectUnionVariant(
+        body.invokeHostFunctionOp.hostFunction,
+        'hostFunctionTypeInvokeContract'
+      ).invokeContract;
+      expect(submitOp.functionName.toString()).toEqual('submit');
+      expect(Address.fromScAddress(submitOp.contractAddress).toString()).toEqual(mockPool.id);
       // the bid is prepared before the fill is submitted
       expect(mockedPrepareInterestBid.mock.invocationCallOrder[0]).toBeLessThan(
         mockedSorobanHelper.submitTransaction.mock.invocationCallOrder[0]

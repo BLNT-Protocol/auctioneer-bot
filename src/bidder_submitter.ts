@@ -1,4 +1,4 @@
-import { PoolContractV2, ScaledAuction } from '@blend-capital/blend-sdk';
+import { PoolContractV2, ScaledAuction } from '@blnt-protocol/blnt-sdk';
 import { rpc } from '@stellar/stellar-sdk';
 import { calculateAuctionFill } from './auction.js';
 import { prepareInterestBid } from './bid_token.js';

@@ -8,7 +8,7 @@ import {
   Request,
   RequestType,
   Reserve,
-} from '@blend-capital/blend-sdk';
+} from '@blnt-protocol/blnt-sdk';
 import { Asset } from '@stellar/stellar-sdk';
 import { APP_CONFIG, AuctionProfit, PoolConfig } from './utils/config.js';
 import { stringify } from './utils/json.js';

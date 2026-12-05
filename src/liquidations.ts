@@ -1,4 +1,4 @@
-import { Pool, PoolOracle, Positions, PositionsEstimate } from '@blend-capital/blend-sdk';
+import { Pool, PoolOracle, Positions, PositionsEstimate } from '@blnt-protocol/blnt-sdk';
 import { updateUser } from './user.js';
 import { APP_CONFIG } from './utils/config.js';
 import { AuctioneerDatabase, AuctionType } from './utils/db.js';

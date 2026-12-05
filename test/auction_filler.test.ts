@@ -40,14 +40,17 @@ const config: AuctionFillerConfig = {
 };
 
 function decodeInvoke(op: string): { fn: string; args: unknown[] } {
-  const invoke = xdr.Operation.fromXDR(op, 'base64')
-    .body()
-    .invokeHostFunctionOp()
-    .hostFunction()
-    .invokeContract();
+  const body = xdr.expectUnionVariant(
+    xdr.Operation.fromXDR(op, 'base64').body,
+    'invokeHostFunction'
+  );
+  const invoke = xdr.expectUnionVariant(
+    body.invokeHostFunctionOp.hostFunction,
+    'hostFunctionTypeInvokeContract'
+  ).invokeContract;
   return {
-    fn: invoke.functionName().toString(),
-    args: invoke.args().map((arg) => scValToNative(arg)),
+    fn: invoke.functionName.toString(),
+    args: invoke.args.map((arg) => scValToNative(arg)),
   };
 }
 

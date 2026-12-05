@@ -1,4 +1,4 @@
-import { PoolV2Event } from '@blend-capital/blend-sdk';
+import { PoolV2Event } from '@blnt-protocol/blnt-sdk';
 export enum EventType {
   VALIDATE = 'validate',
   LEDGER = 'ledger',

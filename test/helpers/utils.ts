@@ -4,7 +4,7 @@ import {
   PoolV2,
   Positions,
   PositionsEstimate,
-} from '@blend-capital/blend-sdk';
+} from '@blnt-protocol/blnt-sdk';
 import { mockPool, mockPoolOracle } from './mocks';
 
 /**

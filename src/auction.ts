@@ -6,7 +6,7 @@ import {
   PoolOracle,
   Request,
   RequestType,
-} from '@blend-capital/blend-sdk';
+} from '@blnt-protocol/blnt-sdk';
 import { valueTierTokenBid, valueTierTokenLot } from './bid_token.js';
 import { getFillerAvailableBalances, getFillerProfitPct } from './filler.js';
 import { APP_CONFIG, PoolConfig } from './utils/config.js';

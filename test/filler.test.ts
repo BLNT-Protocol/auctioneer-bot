@@ -6,7 +6,7 @@ import {
   PriceData,
   Request,
   RequestType,
-} from '@blend-capital/blend-sdk';
+} from '@blnt-protocol/blnt-sdk';
 import { Keypair } from '@stellar/stellar-sdk';
 import { canFillerBid, getFillerProfitPct, managePositions } from '../src/filler';
 import { AppConfig, AuctionProfit, PoolConfig } from '../src/utils/config';

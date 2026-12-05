@@ -5,7 +5,7 @@ import {
   PoolUser,
   PositionsEstimate,
   Request,
-} from '@blend-capital/blend-sdk';
+} from '@blnt-protocol/blnt-sdk';
 import { Keypair, xdr } from '@stellar/stellar-sdk';
 import { calculateAuctionFill, calculateAuctionValue } from '../src/auction.js';
 import { valueTierTokenBid, valueTierTokenLot } from '../src/bid_token.js';

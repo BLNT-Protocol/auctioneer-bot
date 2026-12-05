@@ -1,4 +1,4 @@
-import { PoolOracle, PriceData } from '@blend-capital/blend-sdk';
+import { PoolOracle, PriceData } from '@blnt-protocol/blnt-sdk';
 import { OracleHistory } from '../src/oracle_history.js';
 
 describe('oracleHistory', () => {

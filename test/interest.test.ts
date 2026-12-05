@@ -9,11 +9,11 @@ import {
   PriceData,
   Reserve,
   ReserveData,
-} from '@blend-capital/blend-sdk';
+} from '@blnt-protocol/blnt-sdk';
 import { Keypair } from '@stellar/stellar-sdk';
 import { SorobanHelper } from '../src/utils/soroban_helper.js';
 import { WorkSubmissionType } from '../src/work_submitter.js';
-import { ReserveConfig } from '@blend-capital/blend-sdk';
+import { ReserveConfig } from '@blnt-protocol/blnt-sdk';
 import { checkPoolForInterestAuction } from '../src/interest.js';
 import { APP_CONFIG, PoolConfig } from '../src/utils/config.js';
 

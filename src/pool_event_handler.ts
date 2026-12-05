@@ -1,4 +1,4 @@
-import { PoolEventType } from '@blend-capital/blend-sdk';
+import { PoolEventType } from '@blnt-protocol/blnt-sdk';
 import { ChildProcess } from 'child_process';
 import { EventType, PoolEventEvent } from './events.js';
 import { canFillerBid } from './filler.js';

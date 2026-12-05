@@ -54,7 +54,10 @@ describe('ledger-sensitive authorization', () => {
 
     setInterestAuctionDonateAuth([auth], BACKSTOP, 90n);
 
-    const donateArgs = auth.rootInvocation().subInvocations()[0].function().contractFn().args();
+    const donateArgs = xdr.expectUnionVariant(
+      auth.rootInvocation.subInvocations[0].function,
+      'sorobanAuthorizedFunctionTypeContractFn'
+    ).contractFn.args;
     expect(scValToNative(donateArgs[3])).toBe(90n);
   });
 
@@ -87,7 +90,10 @@ describe('ledger-sensitive authorization', () => {
 
     expect(prepareAuth).toHaveBeenCalledWith([auth], 1000);
     expect(bounded.ledgerBounds).toEqual({ minLedger: 1000, maxLedger: 1001 });
-    const donateArgs = auth.rootInvocation().subInvocations()[0].function().contractFn().args();
+    const donateArgs = xdr.expectUnionVariant(
+      auth.rootInvocation.subInvocations[0].function,
+      'sorobanAuthorizedFunctionTypeContractFn'
+    ).contractFn.args;
     expect(scValToNative(donateArgs[3])).toBe(1000n);
   });
 });
