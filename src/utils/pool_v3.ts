@@ -10,6 +10,7 @@ import {
   ReserveV2,
 } from '@blnt-protocol/blnt-sdk';
 import { Address, rpc, scValToNative, xdr } from '@stellar/stellar-sdk';
+import { Buffer } from 'node:buffer';
 
 /**
  * Loaders for BLNT v3 pools.
@@ -53,9 +54,10 @@ export async function loadPoolMetadataV3(network: Network, poolId: string): Prom
     const key = contractData.key;
     if (key.type === 'scvLedgerKeyContractInstance') {
       const instance = xdr.expectUnionVariant(contractData.val, 'scvContractInstance').instance;
-      wasmHash = xdr
-        .expectUnionVariant(instance.executable, 'contractExecutableWasm')
-        .wasmHash.toString();
+      const hash = xdr.expectUnionVariant(instance.executable, 'contractExecutableWasm').wasmHash;
+      // Preserve the canonical 64-character hexadecimal representation used
+      // by PoolMetadata independently of the SDK hash object's string format.
+      wasmHash = Buffer.from(hash.toBytes()).toString('hex');
       for (const instanceEntry of instance.storage ?? []) {
         const instanceKey = instanceEntry.key;
         if (instanceKey.type !== 'scvSymbol') {
