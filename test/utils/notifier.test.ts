@@ -1,4 +1,4 @@
-import { AuctionType } from '@blend-capital/blend-sdk';
+import { AuctionType } from '@blnt-protocol/blnt-sdk';
 import { sendNotification, getNotificationLevelForAuction } from '../../src/utils/notifier';
 import { APP_CONFIG } from '../../src/utils/config';
 import { NotificationLevel } from '../../src/utils/notifier';

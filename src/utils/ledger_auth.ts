@@ -39,18 +39,12 @@ export function setInterestAuctionDonateAuth(
   let matches = 0;
 
   const updateInvocation = (invocation: xdr.SorobanAuthorizedInvocation): void => {
-    const authorizedFunction = invocation.function();
-    if (
-      authorizedFunction.switch() ===
-      xdr.SorobanAuthorizedFunctionType.sorobanAuthorizedFunctionTypeContractFn()
-    ) {
-      const contractFn = authorizedFunction.contractFn();
-      const contractAddress = Address.fromScAddress(contractFn.contractAddress()).toString();
-      if (
-        contractAddress === backstopAddress &&
-        contractFn.functionName().toString() === 'donate'
-      ) {
-        const args = contractFn.args();
+    const authorizedFunction = invocation.function;
+    if (authorizedFunction.type === 'sorobanAuthorizedFunctionTypeContractFn') {
+      const contractFn = authorizedFunction.contractFn;
+      const contractAddress = Address.fromScAddress(contractFn.contractAddress).toString();
+      if (contractAddress === backstopAddress && contractFn.functionName.toString() === 'donate') {
+        const args = contractFn.args;
         if (args.length !== 4) {
           throw new Error(
             `Unexpected backstop.donate authorization argument count: ${args.length}`
@@ -61,13 +55,13 @@ export function setInterestAuctionDonateAuth(
       }
     }
 
-    for (const subInvocation of invocation.subInvocations()) {
+    for (const subInvocation of invocation.subInvocations) {
       updateInvocation(subInvocation);
     }
   };
 
   for (const authEntry of authEntries) {
-    updateInvocation(authEntry.rootInvocation());
+    updateInvocation(authEntry.rootInvocation);
   }
 
   // At ledger delta 400 the bid is zero and donate is skipped, so simulation

@@ -8,14 +8,15 @@ import {
   ReserveConfigV2,
   ReserveData,
   ReserveV2,
-} from '@blend-capital/blend-sdk';
+} from '@blnt-protocol/blnt-sdk';
 import { Address, rpc, scValToNative, xdr } from '@stellar/stellar-sdk';
+import { Buffer } from 'node:buffer';
 
 /**
  * Loaders for BLNT v3 pools.
  *
  * The v3 pool keeps the v2 storage layout for the data the bot uses (pool config, reserves, positions),
- * but adds storage keys and fields the blend-sdk v2 parsers reject (e.g. `AccessCtrl`, `BLNTTkn`, and
+ * but adds storage keys and fields the legacy v2 parsers reject (e.g. `AccessCtrl`, `BLNTTkn`, and
  * `carry_initialized` on emission data). These loaders only read the entries the bot needs, and skip
  * emissions entirely.
  */
@@ -30,14 +31,14 @@ export async function loadPoolMetadataV3(network: Network, poolId: string): Prom
     new xdr.LedgerKeyContractData({
       contract: contractAddress,
       key: xdr.ScVal.scvLedgerKeyContractInstance(),
-      durability: xdr.ContractDataDurability.persistent(),
+      durability: xdr.ContractDataDurability.persistent,
     })
   );
   const reserveListKey = xdr.LedgerKey.contractData(
     new xdr.LedgerKeyContractData({
       contract: contractAddress,
       key: xdr.ScVal.scvSymbol('ResList'),
-      durability: xdr.ContractDataDurability.persistent(),
+      durability: xdr.ContractDataDurability.persistent,
     })
   );
 
@@ -49,33 +50,36 @@ export async function loadPoolMetadataV3(network: Network, poolId: string): Prom
   let reserveList: string[] | undefined;
   const entries = await stellarRpc.getLedgerEntries(instanceKey, reserveListKey);
   for (const entry of entries.entries ?? []) {
-    const contractData = entry.val.contractData();
-    const key = contractData.key();
-    if (key.switch().name === 'scvLedgerKeyContractInstance') {
-      const instance = contractData.val().instance();
-      wasmHash = instance.executable().wasmHash()?.toString('hex');
-      for (const instanceEntry of instance.storage() ?? []) {
-        const instanceKey = instanceEntry.key();
-        if (instanceKey.switch().name !== 'scvSymbol') {
+    const contractData = xdr.expectUnionVariant(entry.val, 'contractData').contractData;
+    const key = contractData.key;
+    if (key.type === 'scvLedgerKeyContractInstance') {
+      const instance = xdr.expectUnionVariant(contractData.val, 'scvContractInstance').instance;
+      const hash = xdr.expectUnionVariant(instance.executable, 'contractExecutableWasm').wasmHash;
+      // Preserve the canonical 64-character hexadecimal representation used
+      // by PoolMetadata independently of the SDK hash object's string format.
+      wasmHash = Buffer.from(hash.toBytes()).toString('hex');
+      for (const instanceEntry of instance.storage ?? []) {
+        const instanceKey = instanceEntry.key;
+        if (instanceKey.type !== 'scvSymbol') {
           continue;
         }
-        switch (instanceKey.sym().toString()) {
+        switch (instanceKey.sym.toString()) {
           case 'Admin':
-            admin = Address.fromScVal(instanceEntry.val()).toString();
+            admin = Address.fromScVal(instanceEntry.val).toString();
             break;
           case 'Backstop':
-            backstop = Address.fromScVal(instanceEntry.val()).toString();
+            backstop = Address.fromScVal(instanceEntry.val).toString();
             break;
           case 'Config':
-            poolConfig = PoolConfig.fromScVal(instanceEntry.val());
+            poolConfig = PoolConfig.fromScVal(instanceEntry.val);
             break;
           case 'Name':
-            name = instanceEntry.val().str().toString();
+            name = xdr.expectUnionVariant(instanceEntry.val, 'scvString').str.toString();
             break;
         }
       }
-    } else if (key.switch().name === 'scvSymbol' && key.sym().toString() === 'ResList') {
-      reserveList = scValToNative(contractData.val());
+    } else if (key.type === 'scvSymbol' && key.sym.toString() === 'ResList') {
+      reserveList = scValToNative(contractData.val);
     }
   }
 
@@ -124,12 +128,13 @@ export async function loadPoolV3(network: Network, poolId: string): Promise<Pool
   const datas = new Map<string, ReserveData>();
   for (const entry of entries.entries) {
     // reserve keys are formatted as [Symbol, Address]
-    const key = entry.val.contractData().key().vec();
-    if (key === null || key.length !== 2) {
+    const key = xdr.expectUnionVariant(entry.val, 'contractData').contractData.key;
+    const keyValues = xdr.expectUnionVariant(key, 'scvVec').vec;
+    if (keyValues === null || keyValues.length !== 2) {
       continue;
     }
-    const keyName = key[0].sym().toString();
-    const assetId = Address.fromScVal(key[1]).toString();
+    const keyName = xdr.expectUnionVariant(keyValues[0], 'scvSymbol').sym.toString();
+    const assetId = Address.fromScVal(keyValues[1]).toString();
     if (keyName === 'ResConfig') {
       configs.set(assetId, ReserveConfigV2.fromLedgerEntryData(entry.val));
     } else if (keyName === 'ResData') {

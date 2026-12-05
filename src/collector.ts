@@ -1,4 +1,4 @@
-import { poolEventV2FromEventResponse } from '@blend-capital/blend-sdk';
+import { poolEventV2FromEventResponse } from '@blnt-protocol/blnt-sdk';
 import { rpc } from '@stellar/stellar-sdk';
 import { ChildProcess } from 'child_process';
 import {

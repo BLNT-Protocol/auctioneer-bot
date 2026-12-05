@@ -1,4 +1,4 @@
-import { PoolOracle } from '@blend-capital/blend-sdk';
+import { PoolOracle } from '@blnt-protocol/blnt-sdk';
 import { AppEvent, EventType, OracleScanEvent } from '../src/events';
 import { checkUsersForLiquidationsAndBadDebt } from '../src/liquidations';
 import { OracleHistory } from '../src/oracle_history';

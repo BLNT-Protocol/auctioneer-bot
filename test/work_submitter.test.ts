@@ -1,4 +1,4 @@
-import { Auction, ContractError, ContractErrorType, FixedMath } from '@blend-capital/blend-sdk';
+import { Auction, ContractError, ContractErrorType, FixedMath } from '@blnt-protocol/blnt-sdk';
 import { Keypair } from '@stellar/stellar-sdk';
 import { AppConfig } from '../src/utils/config';
 import { AuctionType } from '../src/utils/db';

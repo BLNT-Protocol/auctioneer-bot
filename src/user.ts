@@ -1,4 +1,4 @@
-import { Pool, PoolUser, PositionsEstimate } from '@blend-capital/blend-sdk';
+import { Pool, PoolUser, PositionsEstimate } from '@blnt-protocol/blnt-sdk';
 import { AuctioneerDatabase, UserEntry } from './utils/db.js';
 import { logger } from './utils/logger.js';
 

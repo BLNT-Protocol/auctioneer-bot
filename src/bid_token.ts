@@ -1,4 +1,4 @@
-import { Auction, FixedMath, PoolOracle } from '@blend-capital/blend-sdk';
+import { Auction, FixedMath, PoolOracle } from '@blnt-protocol/blnt-sdk';
 import { Asset, Contract, nativeToScVal, Operation } from '@stellar/stellar-sdk';
 import { getFillerAvailableBalances } from './filler.js';
 import { APP_CONFIG } from './utils/config.js';

@@ -1,9 +1,10 @@
 import { SorobanHelper } from './utils/soroban_helper.js';
 import { WorkSubmission, WorkSubmissionType } from './work_submitter.js';
 import { logger } from './utils/logger.js';
-import { FixedMath, AuctionType } from '@blend-capital/blend-sdk';
+import { FixedMath } from '@blnt-protocol/blnt-sdk';
 import { checkFillerSupport } from './filler.js';
 import { APP_CONFIG, PoolConfig } from './utils/config.js';
+import { AuctionType } from './utils/db.js';
 
 /**
  * Check if an interest auction should be created for a pool.

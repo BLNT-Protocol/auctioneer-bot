@@ -1,4 +1,4 @@
-import { Auction, AuctionType, FixedMath } from '@blend-capital/blend-sdk';
+import { Auction, AuctionType, FixedMath } from '@blnt-protocol/blnt-sdk';
 import { Keypair, scValToNative, xdr } from '@stellar/stellar-sdk';
 import {
   acquireTierToken,
@@ -50,14 +50,17 @@ jest.mock('../src/utils/config.js', () => {
  * Decode a base64 invoke contract operation
  */
 function decodeInvoke(op: string): { fn: string; args: any[] } {
-  const invoke = xdr.Operation.fromXDR(op, 'base64')
-    .body()
-    .invokeHostFunctionOp()
-    .hostFunction()
-    .invokeContract();
+  const body = xdr.expectUnionVariant(
+    xdr.Operation.fromXDR(op, 'base64').body,
+    'invokeHostFunction'
+  );
+  const invoke = xdr.expectUnionVariant(
+    body.invokeHostFunctionOp.hostFunction,
+    'hostFunctionTypeInvokeContract'
+  ).invokeContract;
   return {
-    fn: invoke.functionName().toString(),
-    args: invoke.args().map((arg) => scValToNative(arg)),
+    fn: invoke.functionName.toString(),
+    args: invoke.args.map((arg) => scValToNative(arg)),
   };
 }
 
@@ -244,14 +247,19 @@ describe('bid_token', () => {
 
       // max XLM in = 38 * 1.01 = 38.38, available = 10
       expect(sorobanHelper.submitClassicTransaction).toHaveBeenCalledTimes(1);
-      const payment = sorobanHelper.submitClassicTransaction.mock.calls[0][0]
-        .body()
-        .pathPaymentStrictReceiveOp();
-      expect(payment.destAsset().switch().name).toEqual('assetTypeNative');
-      expect(payment.sendAsset().alphaNum4().assetCode().toString()).toContain('USDC');
-      expect(payment.destAmount().toString()).toEqual('283800000');
-      expect(Number(payment.sendMax().toString())).toBeCloseTo(28.38 * xlmPrice * 1.01 * 1e7, -1);
-      expect(payment.path()).toEqual([]);
+      const payment = xdr.expectUnionVariant(
+        sorobanHelper.submitClassicTransaction.mock.calls[0][0].body,
+        'pathPaymentStrictReceive'
+      ).pathPaymentStrictReceiveOp;
+      expect(payment.destAsset.type).toEqual('assetTypeNative');
+      expect(
+        xdr
+          .expectUnionVariant(payment.sendAsset, 'assetTypeCreditAlphanum4')
+          .alphaNum4.assetCode.toString()
+      ).toContain('USDC');
+      expect(payment.destAmount.toString()).toEqual('283800000');
+      expect(Number(payment.sendMax.toString())).toBeCloseTo(28.38 * xlmPrice * 1.01 * 1e7, -1);
+      expect(payment.path).toEqual([]);
 
       expect(sorobanHelper.submitTransaction).toHaveBeenCalledTimes(1);
       const deposit = decodeInvoke(sorobanHelper.submitTransaction.mock.calls[0][0]);
@@ -262,11 +270,12 @@ describe('bid_token', () => {
       balances.set(XLM, 70_0000000n);
       await acquireTierToken(XLM, 100_0000000n, mockPoolOracle, db, sorobanHelper);
 
-      const payment = sorobanHelper.submitClassicTransaction.mock.calls[0][0]
-        .body()
-        .pathPaymentStrictReceiveOp();
+      const payment = xdr.expectUnionVariant(
+        sorobanHelper.submitClassicTransaction.mock.calls[0][0].body,
+        'pathPaymentStrictReceive'
+      ).pathPaymentStrictReceiveOp;
       // 20 XLM available after the reserve
-      expect(payment.destAmount().toString()).toEqual('800000000');
+      expect(payment.destAmount.toString()).toEqual('800000000');
       expect(sorobanHelper.submitTransaction).not.toHaveBeenCalled();
     });
   });

@@ -4,7 +4,7 @@ import {
   PoolUser,
   Positions,
   PositionsEstimate,
-} from '@blend-capital/blend-sdk';
+} from '@blnt-protocol/blnt-sdk';
 import { Keypair } from '@stellar/stellar-sdk';
 import {
   calculateLiquidation,

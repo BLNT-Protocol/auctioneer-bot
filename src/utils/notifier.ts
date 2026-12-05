@@ -1,4 +1,4 @@
-import { AuctionType } from '@blend-capital/blend-sdk';
+import { AuctionType } from '@blnt-protocol/blnt-sdk';
 import { APP_CONFIG } from './config.js';
 import { logger } from './logger.js';
 

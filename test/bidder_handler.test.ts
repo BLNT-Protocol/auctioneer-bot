@@ -1,4 +1,4 @@
-import { Auction } from '@blend-capital/blend-sdk';
+import { Auction } from '@blnt-protocol/blnt-sdk';
 import { Keypair } from '@stellar/stellar-sdk';
 import { AuctionFill, calculateAuctionFill } from '../src/auction';
 import { BidderHandler } from '../src/bidder_handler';

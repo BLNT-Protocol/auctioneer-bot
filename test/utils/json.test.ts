@@ -1,4 +1,4 @@
-import { BlendContractType, PoolEventType, PoolNewAuctionV2Event } from '@blend-capital/blend-sdk';
+import { BlendContractType, PoolEventType, PoolNewAuctionV2Event } from '@blnt-protocol/blnt-sdk';
 import { EventType, PoolEventEvent } from '../../src/events.js';
 import { UserEntry } from '../../src/utils/db.js';
 import { parse, stringify } from '../../src/utils/json.js';

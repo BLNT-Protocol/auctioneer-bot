@@ -1,4 +1,4 @@
-import { Pool, PoolOracle, PoolV2, PriceData, ReserveV2 } from '@blend-capital/blend-sdk';
+import { Pool, PoolOracle, PoolV2, PriceData, ReserveV2 } from '@blnt-protocol/blnt-sdk';
 import Database from 'better-sqlite3';
 import * as fs from 'fs';
 import * as path from 'path';

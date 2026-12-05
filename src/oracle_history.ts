@@ -1,4 +1,4 @@
-import { PoolOracle, PriceData } from '@blend-capital/blend-sdk';
+import { PoolOracle, PriceData } from '@blnt-protocol/blnt-sdk';
 
 export interface PriceChanges {
   up: string[];

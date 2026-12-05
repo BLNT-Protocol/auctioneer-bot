@@ -1,4 +1,4 @@
-import { ContractError, ContractErrorType } from '@blend-capital/blend-sdk';
+import { ContractError, ContractErrorType } from '@blnt-protocol/blnt-sdk';
 
 function replacer(_: any, value: any): any {
   if (typeof value === 'bigint') {
