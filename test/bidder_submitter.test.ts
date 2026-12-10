@@ -14,6 +14,7 @@ import {
   BidderSubmissionType,
   BidderSubmitter,
   FillerUnwind,
+  InterestBidPrep,
 } from '../src/bidder_submitter';
 import { prepareInterestBid } from '../src/bid_token';
 import { getFillerAvailableBalances, managePositions } from '../src/filler';
@@ -666,6 +667,71 @@ describe('BidderSubmitter', () => {
       expect(result).toBe(false);
       expect(mockedSorobanHelper.submitTransaction).not.toHaveBeenCalled();
       expect(mockDb.setFilledAuctionEntry).not.toHaveBeenCalled();
+    });
+
+    describe('bid preparation', () => {
+      let prep: InterestBidPrep;
+
+      beforeEach(() => {
+        mockedPrepareInterestBid.mockResolvedValue(undefined);
+        prep = {
+          type: BidderSubmissionType.PREPARE,
+          auctionEntry: submission.auctionEntry,
+          fillBlock: 1000,
+          percent: 100,
+        };
+      });
+
+      it('prepares the bid for the planned fill block ahead of time', async () => {
+        mockedSorobanHelper.loadLatestLedger.mockResolvedValue(990);
+
+        await expect(bidderSubmitter.submit(prep)).resolves.toBe(true);
+
+        expect(mockedPrepareInterestBid).toHaveBeenCalledWith(
+          mockPool.id,
+          auction,
+          100,
+          1000,
+          mockedSorobanHelper,
+          mockDb
+        );
+        expect(mockedSorobanHelper.submitTransaction).not.toHaveBeenCalled();
+      });
+
+      it('skips preparation once the fill block is next', async () => {
+        mockedSorobanHelper.loadLatestLedger.mockResolvedValue(999);
+
+        await expect(bidderSubmitter.submit(prep)).resolves.toBe(true);
+
+        expect(mockedPrepareInterestBid).not.toHaveBeenCalled();
+      });
+
+      it('skips preparation when the atomic auction filler is configured', async () => {
+        APP_CONFIG.auctionFillerAddress = mockPool.id;
+        mockedSorobanHelper.loadLatestLedger.mockResolvedValue(990);
+
+        await expect(bidderSubmitter.submit(prep)).resolves.toBe(true);
+
+        expect(mockedPrepareInterestBid).not.toHaveBeenCalled();
+      });
+
+      it('retries if preparation fails', async () => {
+        mockedSorobanHelper.loadLatestLedger.mockResolvedValue(990);
+        mockedPrepareInterestBid.mockRejectedValue(new Error('approve failed'));
+
+        await expect(bidderSubmitter.submit(prep)).resolves.toBe(false);
+      });
+
+      it('detects a queued preparation for the auction', () => {
+        bidderSubmitter.submissions = [
+          { retries: 2, timestamp: 0, minRetryTimeout: 1000, submission: prep },
+        ];
+        expect(bidderSubmitter.containsPrepare(submission.auctionEntry)).toBe(true);
+        expect(bidderSubmitter.containsAuction(submission.auctionEntry)).toBe(false);
+        expect(
+          bidderSubmitter.containsPrepare({ ...submission.auctionEntry, user_id: 'other' })
+        ).toBe(false);
+      });
     });
   });
 
