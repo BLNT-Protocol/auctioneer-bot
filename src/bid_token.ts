@@ -31,6 +31,10 @@ const BID_BUFFER_DIVISOR = 1000n;
 // approvals for the backstop are short lived, so unused allowances expire quickly
 const APPROVAL_LEDGERS = 1000;
 
+function addBidBuffer(amount: bigint): bigint {
+  return amount + amount / BID_BUFFER_DIVISOR + 1n;
+}
+
 export function getXlmAddress(): string {
   return Asset.native().contractId(APP_CONFIG.networkPassphrase);
 }
@@ -156,8 +160,9 @@ export async function valueTierTokenLot(
  * @param poolId - The pool the auction is in
  * @param auction - The interest auction
  * @param percent - The percent of the auction that will be filled
- * @param ledger - The earliest ledger the fill can occur. The bid amount does not increase over time, so
- *                 preparing for this ledger covers any later fill.
+ * @param ledger - The earliest ledger the fill can occur
+ * @param approvalLead - Extra ledgers of bid decay the approval covers, so the fill can move earlier
+ *                       without needing another approval
  */
 export async function prepareInterestBid(
   poolId: string,
@@ -165,17 +170,25 @@ export async function prepareInterestBid(
   percent: number,
   ledger: number,
   sorobanHelper: SorobanHelper,
-  db: AuctioneerDatabase
+  db: AuctioneerDatabase,
+  approvalLead: number = 0
 ): Promise<void> {
-  const [scaledAuction] = auction.scale(ledger, percent);
-  for (const [token, amount] of scaledAuction.data.bid) {
+  // The fill is simulated against the last closed ledger, one before the earliest it can land in.
+  // The bid decays each ledger, so it is larger there, and the simulation fails if the filler's
+  // balance or allowance only covers the bid at the fill ledger.
+  const simLedger = Math.max(ledger - 1, auction.data.block);
+  const approvalLedger = Math.max(simLedger - approvalLead, auction.data.block);
+  const [simAuction] = auction.scale(simLedger, percent);
+  const [approvalAuction] = auction.scale(approvalLedger, percent);
+  for (const [token, amount] of simAuction.data.bid) {
     if (amount <= 0n) {
       continue;
     }
-    const bidAmount = amount + amount / BID_BUFFER_DIVISOR + 1n;
+    const bidAmount = addBidBuffer(amount);
+    const approvalAmount = addBidBuffer(approvalAuction.data.bid.get(token) ?? amount);
     const poolOracle = await sorobanHelper.loadPoolOracle(poolId);
     await acquireTierToken(token, bidAmount, poolOracle, db, sorobanHelper);
-    await approveBackstop(token, bidAmount, sorobanHelper);
+    await approveBackstop(token, approvalAmount, sorobanHelper);
   }
 }
 

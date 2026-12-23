@@ -23,6 +23,9 @@ import {
 import { SorobanHelper } from './utils/soroban_helper.js';
 import { SubmissionQueue } from './utils/submission_queue.js';
 
+// ledgers the planned fill block can move earlier before the bid needs a new approval
+const APPROVAL_LEAD_LEDGERS = 2;
+
 export type BidderSubmission = AuctionBid | FillerUnwind | InterestBidPrep;
 
 export enum BidderSubmissionType {
@@ -432,14 +435,15 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
           `User: ${prep.auctionEntry.user_id}`
       );
       // The bid amount does not increase over time, so preparing for the planned fill block
-      // covers the fill as long as it does not move earlier.
+      // covers any later fill. The approval lead also covers small moves to an earlier block.
       await prepareInterestBid(
         prep.auctionEntry.pool_id,
         auction,
         prep.percent,
         prep.fillBlock,
         sorobanHelper,
-        this.db
+        this.db,
+        APPROVAL_LEAD_LEDGERS
       );
       return true;
     } catch (e: any) {

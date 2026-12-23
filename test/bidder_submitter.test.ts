@@ -693,7 +693,8 @@ describe('BidderSubmitter', () => {
           100,
           1000,
           mockedSorobanHelper,
-          mockDb
+          mockDb,
+          2
         );
         expect(mockedSorobanHelper.submitTransaction).not.toHaveBeenCalled();
       });
