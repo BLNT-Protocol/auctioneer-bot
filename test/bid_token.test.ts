@@ -318,14 +318,81 @@ describe('bid_token', () => {
         block: 1000,
       });
 
-      // 250 blocks in, the bid has decayed to 75%
+      // simulated 249 blocks in, when the bid has decayed to 75.5%
       await prepareInterestBid(POOL, auction, 100, 1250, sorobanHelper, db);
 
-      const expectedBid = 75_0000000n + 75_0000000n / 1000n + 1n;
+      const expectedBid = 75_5000000n + 75_5000000n / 1000n + 1n;
       expect(sorobanHelper.loadPoolOracle).toHaveBeenCalledWith(POOL);
       const approve = decodeInvoke(sorobanHelper.submitTransaction.mock.calls[0][0]);
       expect(approve.fn).toEqual('approve');
       expect(approve.args[2]).toEqual(expectedBid);
+    });
+
+    // a fixed percentage buffer is not enough late in an auction, as the decay per ledger is
+    // constant but the remaining bid shrinks
+    it.each([235, 300, 350, 399])(
+      'approves enough to simulate the fill %i blocks in, even if it moves earlier',
+      async (delay) => {
+        sorobanHelper.loadLatestLedger.mockResolvedValue(1100);
+        sorobanHelper.loadAllowance.mockResolvedValue({ amount: 0n, expiration_ledger: 0 });
+        balances.set(BLNT_USDC_LP, 1000_0000000n);
+        const auction = new Auction(BACKSTOP, AuctionType.Interest, {
+          bid: new Map([[BLNT_USDC_LP, 692_9074040n]]),
+          lot: new Map([[XLM, 500_0000000n]]),
+          block: 1000,
+        });
+        const bidAt = (ledger: number) =>
+          auction.scale(ledger, 100)[0].data.bid.get(BLNT_USDC_LP) as bigint;
+
+        await prepareInterestBid(POOL, auction, 100, 1000 + delay, sorobanHelper, db, 2);
+
+        const approved = decodeInvoke(sorobanHelper.submitTransaction.mock.calls[0][0]).args[2];
+        expect(approved).toBeGreaterThanOrEqual(bidAt(1000 + delay - 1));
+
+        // the target moves two ledgers earlier - the bid must not need another approval
+        sorobanHelper.submitTransaction.mockClear();
+        sorobanHelper.loadAllowance.mockResolvedValue({
+          amount: approved,
+          expiration_ledger: 2100,
+        });
+        await prepareInterestBid(POOL, auction, 100, 1000 + delay - 2, sorobanHelper, db);
+        expect(approved).toBeGreaterThanOrEqual(bidAt(1000 + delay - 3));
+        expect(sorobanHelper.submitTransaction).not.toHaveBeenCalled();
+      }
+    );
+
+    it('only acquires the simulated bid, not the approval lead', async () => {
+      sorobanHelper.loadLatestLedger.mockResolvedValue(1100);
+      sorobanHelper.loadAllowance.mockResolvedValue({ amount: 0n, expiration_ledger: 0 });
+      // exactly the buffered bid 249 blocks in
+      balances.set(USDC, 75_5000000n + 75_5000000n / 1000n + 1n);
+      const auction = new Auction(BACKSTOP, AuctionType.Interest, {
+        bid: new Map([[USDC, 100_0000000n]]),
+        lot: new Map([[XLM, 500_0000000n]]),
+        block: 1000,
+      });
+
+      await prepareInterestBid(POOL, auction, 100, 1250, sorobanHelper, db, 2);
+
+      // approved for the bid 247 blocks in
+      const approve = decodeInvoke(sorobanHelper.submitTransaction.mock.calls[0][0]);
+      expect(approve.args[2]).toEqual(76_5000000n + 76_5000000n / 1000n + 1n);
+    });
+
+    it('does not scale to before the auction starts', async () => {
+      sorobanHelper.loadLatestLedger.mockResolvedValue(1000);
+      sorobanHelper.loadAllowance.mockResolvedValue({ amount: 0n, expiration_ledger: 0 });
+      balances.set(USDC, 1000_0000000n);
+      const auction = new Auction(BACKSTOP, AuctionType.Interest, {
+        bid: new Map([[USDC, 100_0000000n]]),
+        lot: new Map([[XLM, 500_0000000n]]),
+        block: 1000,
+      });
+
+      await prepareInterestBid(POOL, auction, 100, 1000, sorobanHelper, db, 2);
+
+      const approve = decodeInvoke(sorobanHelper.submitTransaction.mock.calls[0][0]);
+      expect(approve.args[2]).toEqual(100_0000000n + 100_0000000n / 1000n + 1n);
     });
 
     it('does not submit anything if the filler is ready', async () => {

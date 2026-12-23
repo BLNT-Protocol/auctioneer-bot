@@ -345,6 +345,89 @@ describe('BidderHandler', () => {
     expect(mockedBidderSubmitter.addSubmission).toHaveBeenCalledTimes(0);
   });
 
+  describe('interest bid preparation', () => {
+    const ledger = 1000; // nextLedger is 1001
+    let interestEntry: AuctionEntry;
+
+    beforeEach(() => {
+      APP_CONFIG.auctionFillerAddress = undefined;
+      interestEntry = {
+        pool_id: 'pool1',
+        user_id: 'backstop',
+        auction_type: AuctionType.Interest,
+        filler: APP_CONFIG.fillerKeypair.publicKey(),
+        start_block: ledger - 10,
+        fill_block: 0,
+        updated: ledger - 1,
+      };
+      db.setAuctionEntry(interestEntry);
+      mockedSorobanHelper.loadAuction.mockResolvedValue(
+        new Auction('backstop', AuctionType.Interest, {
+          bid: new Map<string, bigint>(),
+          lot: new Map<string, bigint>(),
+          block: ledger - 10,
+        })
+      );
+    });
+
+    afterEach(() => {
+      APP_CONFIG.auctionFillerAddress = undefined;
+    });
+
+    function mockFillAt(block: number) {
+      mockedCalcAuctionFill.mockResolvedValue({
+        block,
+        percent: 100,
+        lotValue: 20,
+        bidValue: 19,
+        requests: [],
+      });
+    }
+
+    it('queues a preparation when the fill block is ahead', async () => {
+      mockFillAt(1020);
+
+      await bidderHandler.processEvent({ type: EventType.LEDGER, ledger } as LedgerEvent);
+
+      expect(mockedBidderSubmitter.addSubmission).toHaveBeenCalledTimes(1);
+      expect(mockedBidderSubmitter.addSubmission).toHaveBeenCalledWith(
+        {
+          type: BidderSubmissionType.PREPARE,
+          auctionEntry: { ...interestEntry, fill_block: 1020, updated: ledger },
+          fillBlock: 1020,
+          percent: 100,
+        },
+        2
+      );
+    });
+
+    it('does not queue a preparation when the fill is imminent', async () => {
+      mockFillAt(1002);
+
+      await bidderHandler.processEvent({ type: EventType.LEDGER, ledger } as LedgerEvent);
+
+      expect(mockedBidderSubmitter.addSubmission).not.toHaveBeenCalled();
+    });
+
+    it('does not queue a duplicate preparation', async () => {
+      mockFillAt(1020);
+      mockedBidderSubmitter.containsPrepare.mockReturnValue(true);
+
+      await bidderHandler.processEvent({ type: EventType.LEDGER, ledger } as LedgerEvent);
+
+      expect(mockedBidderSubmitter.addSubmission).not.toHaveBeenCalled();
+    });
+
+    it('does not queue a preparation when the atomic auction filler is configured', async () => {
+      APP_CONFIG.auctionFillerAddress = 'filler';
+      mockFillAt(1020);
+
+      await bidderHandler.processEvent({ type: EventType.LEDGER, ledger } as LedgerEvent);
+
+      expect(mockedBidderSubmitter.addSubmission).not.toHaveBeenCalled();
+    });
+  });
+
   it('should skip an auction if processing throws on ledger event', async () => {
     let ledger = 1000; // nextLedger is 1001
     let auction_1: AuctionEntry = {

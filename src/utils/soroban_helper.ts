@@ -466,15 +466,14 @@ export class SorobanHelper {
         xdr.expectUnionVariant(ledgerData.entries[0].val, 'contractData').contractData.val
       );
 
-      if (
-        allowance === undefined ||
-        allowance.expiration_ledger === undefined ||
-        allowance.amount === undefined
-      ) {
+      // Stellar asset contracts (e.g. USDC, XLM) store the expiration as `live_until_ledger`, while
+      // some token contracts use `expiration_ledger`
+      const expirationLedger = allowance?.live_until_ledger ?? allowance?.expiration_ledger;
+      if (expirationLedger === undefined || allowance.amount === undefined) {
         throw new Error('Invalid allowance data');
       }
 
-      return allowance;
+      return { expiration_ledger: expirationLedger, amount: allowance.amount };
     } catch (e) {
       logger.error(
         `Error loading allowance expiration for tokenId: ${tokenId}\n` +

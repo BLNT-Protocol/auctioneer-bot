@@ -1,5 +1,10 @@
 import { calculateAuctionFill } from './auction.js';
-import { AuctionBid, BidderSubmissionType, BidderSubmitter } from './bidder_submitter.js';
+import {
+  AuctionBid,
+  BidderSubmissionType,
+  BidderSubmitter,
+  InterestBidPrep,
+} from './bidder_submitter.js';
 import { AppEvent, EventType } from './events.js';
 import { APP_CONFIG } from './utils/config.js';
 import { AuctioneerDatabase, AuctionType } from './utils/db.js';
@@ -8,6 +13,9 @@ import { stringify } from './utils/json.js';
 import { logger } from './utils/logger.js';
 import { getNotificationLevelForAuction, sendNotification } from './utils/notifier.js';
 import { SorobanHelper } from './utils/soroban_helper.js';
+
+// The minimum number of ledgers before the fill block to queue an interest bid preparation
+const MIN_PREPARE_LEDGERS = 2;
 
 export class BidderHandler {
   private db: AuctioneerDatabase;
@@ -100,6 +108,25 @@ export class BidderHandler {
                 auctionEntry.fill_block = fill.block;
                 auctionEntry.updated = appEvent.ledger;
                 this.db.setAuctionEntry(auctionEntry);
+
+                // Without the atomic auction filler, interest fills need the bid token acquired and the
+                // backstop approved first. Do this ahead of the fill block so those transactions don't
+                // push the fill past its target ledger. Skip it when the fill is imminent, as the queue
+                // is FIFO and a prep transaction would delay the bid.
+                if (
+                  auctionEntry.auction_type === AuctionType.Interest &&
+                  APP_CONFIG.auctionFillerAddress === undefined &&
+                  fill.block - nextLedger >= MIN_PREPARE_LEDGERS &&
+                  !this.submissionQueue.containsPrepare(auctionEntry)
+                ) {
+                  const prep: InterestBidPrep = {
+                    type: BidderSubmissionType.PREPARE,
+                    auctionEntry: { ...auctionEntry },
+                    fillBlock: fill.block,
+                    percent: fill.percent,
+                  };
+                  this.submissionQueue.addSubmission(prep, 2);
+                }
               }
               if (auctionEntry.fill_block <= nextLedger) {
                 let submission: AuctionBid = {
