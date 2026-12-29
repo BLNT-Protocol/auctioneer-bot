@@ -68,6 +68,32 @@ export async function calculateAuctionFill(
 }
 
 /**
+ * Check if bid tokens the filler already holds are spent on the auction. The atomic auction filler
+ * always acquires the bid from USDC, so held tokens only count for interest auctions without it.
+ */
+function usesHeldBidTokens(auction: Auction): boolean {
+  return auction.type === AuctionType.Interest && APP_CONFIG.auctionFillerAddress === undefined;
+}
+
+/**
+ * Get the portion of an interest auction's full bid the filler can pay with the bid token it holds,
+ * where 1 is the full bid. A bid of USDC is excluded, as it is covered by the USDC balance.
+ *
+ * A small margin is held back, as the fill is simulated one ledger before it lands, where the bid is
+ * 0.5% of the full bid larger, and `prepareInterestBid` adds a 0.1% buffer.
+ */
+function getHeldBidScalar(auction: Auction, fillerBalances: Map<string, bigint>): number {
+  // interest auctions are bid on with a single token
+  const [bidToken, bidAmount] = Array.from(auction.data.bid.entries())[0] ?? [];
+  if (bidToken === undefined || bidToken === APP_CONFIG.usdcAddress || !bidAmount) {
+    return 0;
+  }
+  const margin = bidAmount / 200n + bidAmount / 1000n + 2n;
+  const held = (fillerBalances.get(bidToken) ?? 0n) - margin;
+  return held > 0n ? Number(held) / Number(bidAmount) : 0;
+}
+
+/**
  * Calculate the block fill and fill percent for a given auction.
  *
  * @param poolConfig - The pool configuration to calculate the block fill for
@@ -100,6 +126,9 @@ export async function calculateBlockFillAndPercent(
     case AuctionType.Interest:
     case PROTOCOL_FEE_AUCTION:
       relevant_assets.push(APP_CONFIG.usdcAddress);
+      if (usesHeldBidTokens(auction)) {
+        relevant_assets.push(...Array.from(auction.data.bid.keys()));
+      }
       break;
     case AuctionType.BadDebt:
       relevant_assets.push(...Array.from(auction.data.bid.keys()));
@@ -143,7 +172,11 @@ export async function calculateBlockFillAndPercent(
   // filler waits until they can fully fill the interest auction
   if (auction.type === AuctionType.Interest || auction.type === PROTOCOL_FEE_AUCTION) {
     const usdcBalance = FixedMath.toFloat(fillerBalances.get(APP_CONFIG.usdcAddress) ?? 0n, 7);
-    const usdcMaxIn = auctionValue.bidValue * bidScalar * 1.01; // allow for 1% slippage from mint price
+    // only the part of the bid not covered by bid tokens the filler already holds is bought with USDC
+    const heldBidScalar = usesHeldBidTokens(auction)
+      ? getHeldBidScalar(auction, fillerBalances)
+      : 0;
+    const usdcMaxIn = auctionValue.bidValue * Math.max(0, bidScalar - heldBidScalar) * 1.01; // allow for 1% slippage from mint price
     if (usdcMaxIn > usdcBalance) {
       const additionalUsdcNeeded = usdcMaxIn - usdcBalance;
       const usdcStepSize = auctionValue.bidValue / 200;

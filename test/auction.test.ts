@@ -10,7 +10,8 @@ import { Keypair, xdr } from '@stellar/stellar-sdk';
 import { calculateAuctionFill, calculateAuctionValue } from '../src/auction.js';
 import { valueTierTokenBid, valueTierTokenLot } from '../src/bid_token.js';
 import { getFillerAvailableBalances, getFillerProfitPct } from '../src/filler.js';
-import { PoolConfig } from '../src/utils/config.js';
+import { planAtomicBid } from '../src/utils/auction_filler.js';
+import { APP_CONFIG, PoolConfig } from '../src/utils/config.js';
 import { AuctioneerDatabase } from '../src/utils/db.js';
 import { SorobanHelper } from '../src/utils/soroban_helper.js';
 import {
@@ -31,6 +32,7 @@ import { expectRelApproxEqual } from './helpers/utils.js';
 jest.mock('../src/utils/soroban_helper.js');
 jest.mock('../src/filler.js');
 jest.mock('../src/bid_token.js');
+jest.mock('../src/utils/auction_filler.js');
 jest.mock('../src/utils/config.js', () => {
   return {
     APP_CONFIG: {
@@ -65,6 +67,8 @@ describe('auctions', () => {
   const mockedValueTierTokenLot = valueTierTokenLot as jest.MockedFunction<
     typeof valueTierTokenLot
   >;
+
+  const mockedPlanAtomicBid = planAtomicBid as jest.MockedFunction<typeof planAtomicBid>;
 
   beforeEach(() => {
     jest.resetAllMocks();
@@ -149,7 +153,10 @@ describe('auctions', () => {
       expectRelApproxEqual(fill.lotValue, 260.5722, 0.005);
       expectRelApproxEqual(fill.bidValue, 234.2387, 0.005);
 
-      expect(mockedGetFilledAvailableBalances).toHaveBeenCalledWith([USDC], mockedSorobanHelper);
+      expect(mockedGetFilledAvailableBalances).toHaveBeenCalledWith(
+        [USDC, TIER_TOKEN],
+        mockedSorobanHelper
+      );
     });
 
     it('calcs fill for interest auction and delays block to fully fill', async () => {
@@ -232,7 +239,123 @@ describe('auctions', () => {
       expectRelApproxEqual(fill.lotValue, 260.5722, 0.005);
       expect(fill.bidValue).toEqual(0);
 
-      expect(mockedGetFilledAvailableBalances).toHaveBeenCalledWith([USDC], mockedSorobanHelper);
+      expect(mockedGetFilledAvailableBalances).toHaveBeenCalledWith(
+        [USDC, TIER_TOKEN],
+        mockedSorobanHelper
+      );
+    });
+
+    describe('interest auction with held bid tokens', () => {
+      // without a balance limit, the fill is planned 283 ledgers in, where 58.5% of the bid is due
+      const FULL_BID = FixedMath.toFixed(728.01456);
+      const BID_AT_283 = (FULL_BID * 117n) / 200n;
+      // the bid is due one ledger earlier in simulation, plus the 0.1% buffer when preparing the bid
+      const BID_WITH_BUFFER = (((FULL_BID * 118n) / 200n) * 1001n) / 1000n + 1n;
+
+      const calcFill = async (balances: [string, bigint][], bidToken: string = TIER_TOKEN) => {
+        const auction = new Auction(BACKSTOP, AuctionType.Interest, {
+          lot: new Map<string, bigint>([
+            [XLM, FixedMath.toFixed(120)],
+            [USDC, FixedMath.toFixed(210)],
+            [EURC, FixedMath.toFixed(34)],
+            [AQUA, FixedMath.toFixed(2500)],
+          ]),
+          bid: new Map<string, bigint>([[bidToken, FULL_BID]]),
+          block: MOCK_LEDGER,
+        });
+        mockedGetFillerProfitPct.mockReturnValue(0.1);
+        mockedGetFilledAvailableBalances.mockResolvedValue(new Map(balances));
+        const fill = await calculateAuctionFill(
+          poolConfig,
+          auction,
+          MOCK_LEDGER + 1,
+          mockedSorobanHelper,
+          db
+        );
+        return fill.block - MOCK_LEDGER;
+      };
+
+      afterEach(() => {
+        delete APP_CONFIG.auctionFillerAddress;
+      });
+
+      it('does not delay without USDC if the held tokens cover the bid', async () => {
+        expect(
+          await calcFill([
+            [USDC, 0n],
+            [TIER_TOKEN, FULL_BID],
+          ])
+        ).toEqual(283);
+        // the full bid is not needed, only what is due at the fill block
+        expect(
+          await calcFill([
+            [USDC, 0n],
+            [TIER_TOKEN, (FULL_BID * 60n) / 100n],
+          ])
+        ).toEqual(283);
+        expect(mockedGetFilledAvailableBalances).toHaveBeenCalledWith(
+          [USDC, TIER_TOKEN],
+          mockedSorobanHelper
+        );
+      });
+
+      it('delays if held tokens only cover the bid at the fill ledger and not in simulation', async () => {
+        expect(
+          await calcFill([
+            [USDC, 0n],
+            [TIER_TOKEN, BID_AT_283],
+          ])
+        ).toEqual(285);
+        expect(
+          await calcFill([
+            [USDC, 0n],
+            [TIER_TOKEN, BID_WITH_BUFFER - FixedMath.toFixed(1)],
+          ])
+        ).toEqual(284);
+        expect(
+          await calcFill([
+            [USDC, 0n],
+            [TIER_TOKEN, BID_WITH_BUFFER + FixedMath.toFixed(1)],
+          ])
+        ).toEqual(283);
+      });
+
+      it('delays until held tokens cover the bid if there is no USDC', async () => {
+        // 30% of the full bid is due 340 ledgers in, plus the margin for simulation
+        const delay = await calcFill([
+          [USDC, 0n],
+          [TIER_TOKEN, (FULL_BID * 30n) / 100n],
+        ]);
+        expect(delay).toBeGreaterThan(340);
+        expect(delay).toBeLessThanOrEqual(343);
+      });
+
+      it('only requires USDC for the part of the bid that is not held', async () => {
+        const held: [string, bigint] = [TIER_TOKEN, (FULL_BID * 30n) / 100n];
+        // ~29.1% of the full bid of ~$400.41 has to be bought, with 1% slippage
+        expect(await calcFill([[USDC, FixedMath.toFixed(119)], held])).toEqual(283);
+        expect(await calcFill([[USDC, FixedMath.toFixed(110)], held])).toBeGreaterThan(283);
+        // the same USDC is not enough on its own
+        expect(await calcFill([[USDC, FixedMath.toFixed(119)]])).toBeGreaterThan(320);
+      });
+
+      it('does not count a USDC bid balance twice', async () => {
+        // $200 covers 49.5% of the ~$400 bid, after slippage
+        const delay = await calcFill([[USDC, FixedMath.toFixed(200)]], USDC);
+        expect(delay).toEqual(283 + 19);
+      });
+
+      it('ignores held tokens when the atomic auction filler is used', async () => {
+        APP_CONFIG.auctionFillerAddress = BACKSTOP;
+        mockedPlanAtomicBid.mockResolvedValue({ maxUsdcIn: FixedMath.toFixed(400.408) } as any);
+        expect(
+          await calcFill([
+            [USDC, 0n],
+            [TIER_TOKEN, FULL_BID],
+          ])
+        ).toEqual(400);
+        expect(mockedGetFilledAvailableBalances).toHaveBeenCalledWith([USDC], mockedSorobanHelper);
+      });
     });
 
     it('calcs fill for interest auction at next ledger if past target block', async () => {
