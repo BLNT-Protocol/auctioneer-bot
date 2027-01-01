@@ -62,10 +62,16 @@ Without `auctionFillerAddress`, interest auctions use the legacy non-atomic fall
 
 - **Interest auctions** are created with an empty bid, letting the pool select the tier. The bot simulates the auction first, as the pool only includes the selected tier's share of the backstop credit in the lot. Lots can include up to 4 assets, and the backstop credit must be over `minInterestValue`.
 - **Bad debt auctions** are created with an empty bid and lot, letting the pool select the debt and tier. Lots are the selected tier's token, and are valued as the USDC received by selling it.
-- **User liquidation auctions** are unchanged from Blend v2.
+- **User liquidation auctions** prefer the complete supported collateral lot when it fits the position limit. On a declining bid the bot budgets for the simulation ledger's higher debt when the filler has no existing debt in that asset. It waits through the transition to a zero bid and then omits repayments.
 - **Protocol fee auctions** (auction type 3) are valued and filled when `auctionFillerAddress` is configured.
 
 The tier tokens must be included in `supportedBid` to bid on interest auctions, and in `supportedLot` to bid on bad debt auctions. The bot logs each pool's tier tokens on startup. When the atomic filler is configured, all four canonical interest-tier assets and protocol-fee BLNT bids are acquired from USDC in the same transaction as the fill.
+
+#### V3 liquidation settlement
+
+The bot simulates the ordinary fill first. If a full liquidation returns `InternalReserveNotFound`, it can simulate one revised submission with temporary, non-collateral supplies and matching withdrawals. Each additional reserve must be enabled, supported on both sides, have at least six decimals and enough cap and wallet balance, and have no existing ordinary filler supply. The bot uses at most two base units per reserve and preserves the 50 XLM balance floor. Rounding can cost one base unit per reserve. All requests settle together.
+
+The bot delays repeated contract errors for five ledgers, resuming earlier at the zero bid (age 400) or stale threshold (age 500). At age 500 it checks that the tracked liquidation still matches on chain and requests deletion. The deletion event schedules a fresh borrower health check.
 
 ### Configuration
 

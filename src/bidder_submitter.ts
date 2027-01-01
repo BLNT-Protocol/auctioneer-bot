@@ -1,5 +1,10 @@
-import { PoolContractV2, ScaledAuction } from '@blnt-protocol/blnt-sdk';
-import { rpc } from '@stellar/stellar-sdk';
+import { ContractError, PoolContractV2, ScaledAuction } from '@blnt-protocol/blnt-sdk';
+import {
+  liquidationOptions,
+  RequoteLiquidation,
+  STALE_LIQUIDATION_AGE,
+  ZERO_BID_AGE,
+} from './liquidation_settlement.js';
 import { calculateAuctionFill } from './auction.js';
 import { prepareInterestBid } from './bid_token.js';
 import { getFillerAvailableBalances, managePositions } from './filler.js';
@@ -77,6 +82,19 @@ function valueAtExecutionLedger(
 
 export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
   db: AuctioneerDatabase;
+
+  private readonly deferred = new Map<string, number>();
+
+  private auctionKey(entry: AuctionEntry): string {
+    return [entry.pool_id, entry.user_id, entry.auction_type, entry.start_block].join(':');
+  }
+
+  isDeferred(entry: AuctionEntry, ledger: number): boolean {
+    for (const [key, until] of this.deferred) {
+      if (ledger >= until) this.deferred.delete(key);
+    }
+    return this.deferred.has(this.auctionKey(entry));
+  }
 
   constructor(db: AuctioneerDatabase) {
     super();
@@ -160,24 +178,34 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
   }
 
   async submitBid(sorobanHelper: SorobanHelper, auctionBid: AuctionBid): Promise<boolean> {
+    const entry = auctionBid.auctionEntry;
+    let ledger = 0;
     try {
       logger.info(`Submitting bid for auction ${stringify(auctionBid.auctionEntry, 2)}`);
-      const currLedger = (
-        await new rpc.Server(
-          sorobanHelper.network.rpc,
-          sorobanHelper.network.opts
-        ).getLatestLedger()
-      ).sequence;
-      const nextLedger = currLedger + 1;
+      ledger = await sorobanHelper.loadLatestLedger();
+      if (this.isDeferred(entry, ledger)) return true;
+      const nextLedger = ledger + 1;
 
       const auction = await sorobanHelper.loadAuction(
-        auctionBid.auctionEntry.pool_id,
-        auctionBid.auctionEntry.user_id,
-        auctionBid.auctionEntry.auction_type
+        entry.pool_id,
+        entry.user_id,
+        entry.auction_type
       );
 
+      if (
+        entry.auction_type === AuctionType.Liquidation &&
+        auction?.data.block !== entry.start_block
+      ) {
+        // Discard only the queued instance. A replacement may already be tracked.
+        this.db.deleteAuctionEntry(
+          entry.pool_id,
+          entry.user_id,
+          entry.auction_type,
+          entry.start_block
+        );
+        return true;
+      }
       if (auction === undefined) {
-        // allow bidder handler to re-process the auction entry
         return true;
       }
 
@@ -187,6 +215,31 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
       if (!poolConfig) {
         // allow bidder handler to re-process the auction entry
         return true;
+      }
+
+      if (entry.auction_type === AuctionType.Liquidation) {
+        const age = ledger - auction.data.block;
+        if (age >= STALE_LIQUIDATION_AGE) {
+          const op = new PoolContractV2(entry.pool_id).delAuction(
+            AuctionType.Liquidation,
+            entry.user_id
+          );
+          await sorobanHelper.submitTransaction(op, APP_CONFIG.fillerKeypair);
+          this.db.deleteAuctionEntry(
+            entry.pool_id,
+            entry.user_id,
+            entry.auction_type,
+            entry.start_block
+          );
+          logger.info(`Deleted stale liquidation in ${entry.pool_id} for ${entry.user_id}`);
+          return true;
+        }
+        // Wait for both simulation and execution to agree on an empty bid.
+        if (age === ZERO_BID_AGE - 1) return true;
+        if (entry.filler !== APP_CONFIG.fillerKeypair.publicKey()) {
+          logger.warn(`Skipping liquidation queued for a different filler in ${entry.pool_id}`);
+          return true;
+        }
       }
 
       const fill = await calculateAuctionFill(
@@ -287,7 +340,9 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
                   );
                 },
               }
-            : undefined
+            : entry.auction_type === AuctionType.Liquidation
+              ? liquidationOptions(sorobanHelper, poolConfig, auction, fill.requests, nextLedger)
+              : undefined
         );
         const [scaledAuction] = auction.scale(result.ledger, fill.percent);
         const bidTotal = valueAtExecutionLedger(
@@ -358,6 +413,20 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
       // allow bidder handler to re-process the auction entry
       return true;
     } catch (e: any) {
+      if (e instanceof RequoteLiquidation) return true;
+      const deterministic =
+        entry.auction_type === AuctionType.Liquidation &&
+        ledger > 0 &&
+        e instanceof ContractError &&
+        e.type > 0;
+      if (deterministic) {
+        // Release the signer while waiting, but re-evaluate when the bid
+        // disappears or the auction becomes eligible for cleanup.
+        const zero = entry.start_block + ZERO_BID_AGE;
+        const stale = entry.start_block + STALE_LIQUIDATION_AGE;
+        const nextBoundary = ledger < zero ? zero : ledger < stale ? stale : Infinity;
+        this.deferred.set(this.auctionKey(entry), Math.min(ledger + 5, nextBoundary));
+      }
       const logMessage =
         `Error submitting fill for auction\n` +
         `Type: ${auctionTypeName(auctionBid.auctionEntry.auction_type)}\n` +
@@ -370,7 +439,7 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
         getNotificationLevelForAuction(auctionBid.auctionEntry.auction_type, false)
       );
       logger.error(logMessage, e);
-      return false;
+      return deterministic;
     }
   }
 

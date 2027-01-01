@@ -1,0 +1,168 @@
+import {
+  Auction,
+  AuctionType,
+  ContractErrorType,
+  PoolContractV2,
+  Pool,
+  Positions,
+  Request,
+  RequestType,
+  ReserveConfigV2,
+} from '@blnt-protocol/blnt-sdk';
+import { checkFillerSupport, getFillerAvailableBalances } from './filler.js';
+import { APP_CONFIG, PoolConfig } from './utils/config.js';
+import { SorobanHelper, SubmitTransactionOptions } from './utils/soroban_helper.js';
+
+export const ZERO_BID_AGE = 400;
+export const STALE_LIQUIDATION_AGE = 500;
+
+// Limit each temporary supply to two base units. With at least six decimals,
+// even the gross amount is at most 0.000002 tokens per reserve.
+const MAX_SUPPLY = 2n;
+const MIN_OPERATIONAL_B_RATE = 100_000_000_000n; // V3 uses 12 decimals.
+
+function supportedSupply(pool: Pool, index: number, shares: bigint): bigint | undefined {
+  const reserve = pool.reserves.get(pool.metadata.reserveList[index]);
+  if (
+    !reserve ||
+    reserve.config.index !== index ||
+    !(reserve.config instanceof ReserveConfigV2) ||
+    reserve.data.bRate < 0n
+  ) {
+    return undefined;
+  }
+  if (reserve.toAssetFromBToken(shares) === 0n) return 0n;
+  if (
+    !reserve.config.enabled ||
+    reserve.config.decimals < 6 ||
+    reserve.data.bRate < MIN_OPERATIONAL_B_RATE
+  ) {
+    return undefined;
+  }
+  for (let amount = 1n; amount <= MAX_SUPPLY; amount++) {
+    const minted = reserve.toBTokensFromAssetFloor(amount);
+    if (
+      minted > 0n &&
+      reserve.toAssetFromBToken(minted) > 0n &&
+      reserve.toAssetFromBToken(reserve.data.bSupply + minted) <= reserve.config.supply_cap
+    ) {
+      return amount;
+    }
+  }
+  return undefined;
+}
+
+/** A full V3 liquidation can require a write for a collateral reserve
+ * outside the delivered assets. Account for those reserves in the same
+ * submit and unwind only the new, non-collateral supply. */
+function planReserveSupplies(
+  pool: Pool,
+  config: PoolConfig,
+  borrower: Positions,
+  filler: Positions,
+  touched: Set<string>
+): Map<string, bigint> | undefined {
+  if (pool.metadata.status > 3 || borrower.collateral.size > pool.metadata.maxPositions) {
+    return undefined;
+  }
+  const extra = new Map<string, bigint>();
+  for (const [index, shares] of borrower.collateral) {
+    const asset = pool.metadata.reserveList[index];
+    if (touched.has(asset)) continue;
+    if (!asset || shares <= 0n || !checkFillerSupport(config, [asset], [asset])) return undefined;
+    const amount = supportedSupply(pool, index, shares);
+    if (amount === undefined) return undefined;
+    if (amount === 0n) continue;
+    if ((filler.supply.get(index) ?? 0n) !== 0n) return undefined;
+    extra.set(asset, amount);
+  }
+  return extra.size > 0 ? extra : undefined;
+}
+
+async function completeLiquidation(
+  helper: SorobanHelper,
+  config: PoolConfig,
+  auction: Auction,
+  ledger: number,
+  requests: Request[]
+): Promise<Request[] | undefined> {
+  const [fill] = requests;
+  if (
+    auction.type !== AuctionType.Liquidation ||
+    fill?.request_type !== RequestType.FillUserLiquidationAuction ||
+    fill.address !== auction.user ||
+    fill.amount !== 100n
+  ) {
+    return undefined;
+  }
+
+  const [pool, borrower, filler] = await Promise.all([
+    helper.loadPool(config.poolAddress),
+    helper.loadUser(config.poolAddress, auction.user),
+    helper.loadUser(config.poolAddress, APP_CONFIG.fillerKeypair.publicKey()),
+  ]);
+  const [scaled] = auction.scale(ledger, 100);
+  const touched = new Set<string>();
+  for (const side of [scaled.data.bid, scaled.data.lot]) {
+    for (const [asset, amount] of side) if (amount > 0n) touched.add(asset);
+  }
+  for (const request of requests.slice(1)) touched.add(request.address.toString());
+
+  const extra = planReserveSupplies(pool, config, borrower.positions, filler.positions, touched);
+  if (!extra) return undefined;
+  const available = await getFillerAvailableBalances([...extra.keys()], helper);
+  const before: Request[] = [];
+  const after: Request[] = [];
+  for (const [address, amount] of extra) {
+    if ((available.get(address) ?? 0n) < amount) return undefined;
+    before.push({ request_type: RequestType.Supply, address, amount });
+    // V3 caps the withdrawal at the sender's actual minted supply.
+    after.push({ request_type: RequestType.Withdraw, address, amount });
+  }
+  return [...before, ...requests, ...after];
+}
+
+export function liquidationOptions(
+  helper: SorobanHelper,
+  config: PoolConfig,
+  auction: Auction,
+  requests: Request[],
+  nextLedger: number
+): SubmitTransactionOptions {
+  const zeroAt = auction.data.block + ZERO_BID_AGE;
+  return {
+    prepareAuthForLedger: (_, target) => {
+      // A repayment of a now-empty bid would fail or affect pre-existing debt.
+      if (target < nextLedger || (nextLedger < zeroAt && target >= zeroAt)) {
+        throw new RequoteLiquidation();
+      }
+    },
+    retrySimulation: async (error, ledger) => {
+      if (error !== ContractErrorType.InternalReserveNotFound) return undefined;
+      const revised = await completeLiquidation(helper, config, auction, ledger, requests);
+      if (!revised) return undefined;
+      const current = await helper.loadAuction(config.poolAddress, auction.user, auction.type);
+      if (
+        !current ||
+        current.data.block !== auction.data.block ||
+        !sameSide(current.data.bid, auction.data.bid) ||
+        !sameSide(current.data.lot, auction.data.lot)
+      ) {
+        throw new RequoteLiquidation();
+      }
+      const owner = APP_CONFIG.fillerKeypair.publicKey();
+      return new PoolContractV2(config.poolAddress).submit({
+        from: owner,
+        spender: owner,
+        to: owner,
+        requests: revised,
+      });
+    },
+  };
+}
+
+function sameSide(a: Map<string, bigint>, b: Map<string, bigint>): boolean {
+  return a.size === b.size && [...a].every(([asset, amount]) => b.get(asset) === amount);
+}
+
+export class RequoteLiquidation extends Error {}
