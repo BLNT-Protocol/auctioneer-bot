@@ -153,10 +153,8 @@ export async function calculateBlockFillAndPercent(
       }
     }
   } else if (auction.type === AuctionType.Liquidation || auction.type === AuctionType.BadDebt) {
-    const { estimate: fillerPositionEstimates } = await sorobanHelper.loadUserPositionEstimate(
-      pool.id,
-      APP_CONFIG.fillerKeypair.publicKey()
-    );
+    const { estimate: fillerPositionEstimates, user: filler } =
+      await sorobanHelper.loadUserPositionEstimate(pool.id, APP_CONFIG.fillerKeypair.publicKey());
     let canFillWithSafeHF = false;
     let iterations = 0;
     while (!canFillWithSafeHF && iterations < 5) {
@@ -166,6 +164,12 @@ export async function calculateBlockFillAndPercent(
         `Calculating auction fill iteration ${iterations} with delay ${fillBlockDelay} for user ${auction.user} in pool ${pool.id} with percent ${fillPercent}`
       );
       const [loopScaledAuction] = auction.scale(auction.data.block + fillBlockDelay, fillPercent);
+      // Simulation sees the last closed ledger. On the declining side its
+      // debt can be greater than the next ledger's by more than the dust buffer.
+      const repayQuote =
+        auction.type === AuctionType.Liquidation && fillBlockDelay > 200 && fillBlockDelay < 400
+          ? auction.scale(auction.data.block + fillBlockDelay - 1, fillPercent)[0]
+          : loopScaledAuction;
       iterations++;
       // inflate minHealthFactor slightly, to allow for the unwind logic to unwind looped positions safely
       const additionalLiabilities = effectiveLiabilities * bidScalar * (fillPercent / 100);
@@ -190,14 +194,24 @@ export async function calculateBlockFillAndPercent(
           const reserve = pool.reserves.get(assetId);
           const oraclePrice = poolOracle.getPriceFloat(assetId);
           if (reserve !== undefined && oraclePrice !== undefined) {
-            // 100n prevents dust positions from being created, and is deducted from the repaid liability
-            const amountAsUnderlying = reserve.toAssetFromDToken(amount) + 100n;
+            // The extra ledger of headroom must be refundable. If the filler already
+            // owes this asset, keep the usual execution quote plus the dust buffer.
+            const repaymentShares = filler.positions?.liabilities.has(reserve.config.index)
+              ? amount
+              : (repayQuote.data.bid.get(assetId) ?? amount);
+            const amountAsUnderlying = reserve.toAssetFromDToken(repaymentShares) + 100n;
             const repaidLiability = amountAsUnderlying <= balance ? amountAsUnderlying : balance;
             if (amountAsUnderlying > balance) {
               allBidLiabilitiesRepaid = false;
             }
+            // Only credit debt taken on at the planned execution ledger.
+            const expectedDebt = reserve.toAssetFromDToken(amount);
+            const credited = repaidLiability > 100n ? repaidLiability - 100n : 0n;
             const effectiveLiability =
-              FixedMath.toFloat(repaidLiability - 100n, reserve.config.decimals) *
+              FixedMath.toFloat(
+                credited < expectedDebt ? credited : expectedDebt,
+                reserve.config.decimals
+              ) *
               reserve.getLiabilityFactor() *
               oraclePrice;
             limitToHF += effectiveLiability;

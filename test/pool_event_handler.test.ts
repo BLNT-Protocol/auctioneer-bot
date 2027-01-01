@@ -509,6 +509,46 @@ describe('poolEventHandler', () => {
     expect(auctionEntries.length).toEqual(0);
   });
 
+  it('rechecks a borrower on stale liquidation deletion even after local cleanup', async () => {
+    const user = Keypair.random().publicKey();
+    const deletion: PoolEventEvent = {
+      timestamp: 777,
+      type: EventType.POOL_EVENT,
+      event: {
+        id: '1',
+        contractId: mockPool.id,
+        contractType: BlendContractType.Pool,
+        ledger: 12345,
+        ledgerClosedAt: '2021-10-01T00:00:00Z',
+        txHash: '0x123',
+        eventType: PoolEventType.DeleteAuction,
+        auctionType: AuctionType.Liquidation,
+        user,
+      },
+    };
+    await poolEventHandler.handlePoolEvent(deletion);
+    expect(mockedSendEvent).toHaveBeenCalledWith(mockedWorkerProcess, {
+      type: EventType.CHECK_USER,
+      timestamp: expect.any(Number),
+      poolId: mockPool.id,
+      userId: user,
+    });
+
+    const replacement = {
+      pool_id: mockPool.id,
+      user_id: user,
+      auction_type: AuctionType.Liquidation,
+      filler: APP_CONFIG.fillerKeypair.publicKey(),
+      start_block: deletion.event.ledger + 1,
+      fill_block: 0,
+      updated: deletion.event.ledger,
+    };
+    db.setAuctionEntry(replacement);
+    await poolEventHandler.handlePoolEvent(deletion);
+    expect(db.getAuctionEntry(mockPool.id, user, AuctionType.Liquidation)).toEqual(replacement);
+    expect(mockedSendEvent).toHaveBeenCalledTimes(1);
+  });
+
   it('deletes ongoing auction for delete liquidation auction event', async () => {
     let other_user = Keypair.random().publicKey();
     let user = Keypair.random().publicKey();

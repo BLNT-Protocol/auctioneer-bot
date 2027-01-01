@@ -1,3 +1,4 @@
+import { STALE_LIQUIDATION_AGE } from './liquidation_settlement.js';
 import { calculateAuctionFill } from './auction.js';
 import { AuctionBid, BidderSubmissionType, BidderSubmitter } from './bidder_submitter.js';
 import { AppEvent, EventType } from './events.js';
@@ -36,7 +37,10 @@ export class BidderHandler {
 
           for (let auctionEntry of auctions) {
             try {
-              if (this.submissionQueue.containsAuction(auctionEntry)) {
+              if (
+                this.submissionQueue.containsAuction(auctionEntry) ||
+                this.submissionQueue.isDeferred(auctionEntry, appEvent.ledger)
+              ) {
                 // auction already being bid on
                 continue;
               }
@@ -56,6 +60,18 @@ export class BidderHandler {
                 continue;
               }
 
+              if (
+                auctionEntry.auction_type === AuctionType.Liquidation &&
+                appEvent.ledger >= auctionEntry.start_block + STALE_LIQUIDATION_AGE
+              ) {
+                // Revalidate on-chain in the signer queue, even if pricing is unavailable.
+                this.submissionQueue.addSubmission(
+                  { type: BidderSubmissionType.BID, auctionEntry },
+                  0
+                );
+                continue;
+              }
+
               const ledgersToFill = auctionEntry.fill_block - nextLedger;
               if (auctionEntry.fill_block === 0 || ledgersToFill <= 5 || ledgersToFill % 10 === 0) {
                 // recalculate the auction
@@ -71,7 +87,8 @@ export class BidderHandler {
                   this.db.deleteAuctionEntry(
                     auctionEntry.pool_id,
                     auctionEntry.user_id,
-                    auctionEntry.auction_type
+                    auctionEntry.auction_type,
+                    auctionEntry.start_block
                   );
                   continue;
                 }
@@ -99,7 +116,7 @@ export class BidderHandler {
                 logger.info(logMessage);
                 auctionEntry.fill_block = fill.block;
                 auctionEntry.updated = appEvent.ledger;
-                this.db.setAuctionEntry(auctionEntry);
+                if (this.db.updateAuctionQuote(auctionEntry).changes === 0) continue;
               }
               if (auctionEntry.fill_block <= nextLedger) {
                 let submission: AuctionBid = {

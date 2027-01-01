@@ -43,6 +43,8 @@ export interface ErrorTimeout {
 
 export interface SubmitTransactionOptions {
   prepareAuthForLedger?: PrepareAuthForLedger;
+  // Replan once, and only after an unsuccessful simulation (before signing).
+  retrySimulation?: (error: ContractErrorType, ledger: number) => Promise<string | undefined>;
 }
 
 // immutable on-chain data, shared across SorobanHelper instances
@@ -583,7 +585,13 @@ export class SorobanHelper {
       return await this.sendTransaction(assembledTx);
     } else {
       const error = parseError(simResult);
-      logger.error(`Tx failed to simlate: ${ContractErrorType[error.type]}`);
+      const replacement = await options?.retrySimulation?.(error.type, simResult.latestLedger);
+      if (replacement) {
+        return this.submitTransaction(replacement, keypair, {
+          prepareAuthForLedger: options?.prepareAuthForLedger,
+        });
+      }
+      logger.error(`Tx failed to simulate: ${ContractErrorType[error.type]}`);
       throw error;
     }
   }
