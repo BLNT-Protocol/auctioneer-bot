@@ -10,6 +10,7 @@ import {
   RequestType,
   ReserveConfigV2,
 } from '@blnt-protocol/blnt-sdk';
+import type { rpc } from '@stellar/stellar-sdk';
 import { checkFillerSupport, getFillerAvailableBalances } from './filler.js';
 import { APP_CONFIG, PoolConfig } from './utils/config.js';
 import { SorobanHelper, SubmitTransactionOptions } from './utils/soroban_helper.js';
@@ -171,3 +172,9 @@ function sameSide(a: Map<string, bigint>, b: Map<string, bigint>): boolean {
 }
 
 export class RequoteLiquidation extends Error {}
+
+export class MissedLedger extends Error {
+  constructor(readonly receipt: rpc.Api.GetMissingTransactionResponse) {
+    super('Accepted liquidation expired without inclusion');
+  }
+}

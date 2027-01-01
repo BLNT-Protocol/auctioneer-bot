@@ -81,6 +81,35 @@ The bidder saves the transaction hash, target ledger and quote in SQLite before 
 
 Normal startup runs `db/setup_db.sh` and adds the `pending_liquidations` table to existing databases. Keep the same database across restarts. If an alert reports that a transaction cannot be reconciled, check the transaction hash and target ledger against a provider with coverage and verify the configured network, pool and filler. The bot retains unresolved attempts and suppresses replacement bids for those auction instances. Recovery uses the original quote for value estimates. Unwind jobs still use the existing in-memory queue.
 
+#### Ledger gaps and RPC failover
+
+The collector checks the network passphrase when it first connects to each provider. It probes the latest ledger on all configured providers in parallel and chooses the highest eligible ledger, preferring `rpcURL` on ties. A probe times out after 1.5 seconds. Other RPC calls have a five-second timeout. Keep the host clock synchronized. The collector rejects heads more than 30 seconds from local time and heads behind the last selected ledger. If every probe fails, the collector alerts and pauses polling for events until a provider recovers. Startup requires a healthy provider.
+
+Add trusted providers for the same network in `fallbackRpcURLs`. The collector temporarily deprioritizes a provider for ten seconds following an event collection failure or a reported bidder RPC failure. Existing signing attempts keep their original provider. The bidder checks the original hash before replacing an uncertain bid. When backups are configured, the collector keeps the event checkpoint if the provider lacks the requested history. Ensure a provider retains that range.
+
+A ledger gap that crosses a known liquidation target triggers a high-priority alert. The bidder processes the current ledger while the collector catches up on events. An accepted transaction missing from a closed ledger with verified history may indicate inclusion contention. A competing partial fill, a failed simulation, an execution failure and an RPC behind the target ledger are logged separately. A missing hash alone cannot establish the reason for a missed bid.
+
+After confirmed non-inclusion, the bidder immediately queues a fresh calculation if the same auction is still tracked and open. It checks the remaining amounts, account state and current price before signing again. Unconfirmed, pruned or mismatched receipts keep the original pending record.
+
+#### Optional liquidation fee budget
+
+The following example shows two independent top-level settings in `data/config.json`. Both can be omitted. Substitute a trusted endpoint and choose limits appropriate for your filler.
+
+```json
+{
+  "fallbackRpcURLs": ["https://backup.example.com"],
+  "liquidationFees": {
+    "profitBps": 50,
+    "maxInclusionFee": 50000,
+    "maxTransactionFee": 200000
+  }
+}
+```
+
+With `liquidationFees`, only user liquidation fills replace the usual percentile and high-priority fee selection. The bot converts estimated gross profit on the planned fill to XLM and offers `profitBps` basis points of it, rounded down to stroops. For example, 50 basis points of 0.4 XLM is 20,000 stroops. The floor is the greater of `baseFee` and 100 stroops, subject to both caps. Missing, nonpositive, future-dated or older-than-five-minute prices for XLM or any quoted asset disable the premium. Zero or negative estimated profit also uses the capped floor.
+
+All three fields are required integers. `profitBps` ranges from 0 to 10,000. `maxInclusionFee` is at least 100 stroops. `maxTransactionFee` must cover the inclusion limit and fit in an unsigned 32-bit integer. It caps the combined fee bids for a single attempt, including resources and any automatic restoration. The bot reduces the inclusion bid if necessary and defers the fill when fewer than 100 stroops remain after resources. A new attempt gets a new budget. These limits do not cap cumulative costs, the value of a position or subsequent unwind fees.
+
 ### Configuration
 
 For an example config file configured to monitor the BLNT V3 mainnet Fixed and

@@ -11,6 +11,8 @@ import {
   scValToNative,
 } from '@stellar/stellar-sdk';
 import { SorobanHelper } from '../../src/utils/soroban_helper';
+import { FeeLimitError } from '../../src/liquidation_fees';
+import { MissedLedger } from '../../src/liquidation_settlement';
 
 jest.mock('../../src/utils/config.js', () => ({ APP_CONFIG: {} }));
 
@@ -106,6 +108,100 @@ describe('SorobanHelper simulation retry', () => {
     expect(signed.signatures).toHaveLength(1);
     expect(signed.operations).toEqual(simulate.mock.calls[1][0].operations);
     expect(signed.operations).not.toEqual(simulate.mock.calls[0][0].operations);
+  });
+
+  function simulated(resource: number) {
+    return {
+      _parsed: true as const,
+      id: '2',
+      latestLedger: 125,
+      events: [],
+      minResourceFee: String(resource),
+      transactionData: new SorobanDataBuilder().setResourceFee(resource),
+      result: { auth: [], retval: nativeToScVal(1n) },
+    };
+  }
+
+  it('caps the signed fee after a revised simulation and reports an accepted miss', async () => {
+    const { helper, op, key, retrySimulation, simulate, send } = fixture();
+    simulate.mockResolvedValueOnce(simulated(9000));
+    send.mockImplementationOnce(
+      async (tx) =>
+        ({
+          status: 'PENDING',
+          hash: Buffer.from(tx.hash()).toString('hex'),
+        }) as rpc.Api.SendTransactionResponse
+    );
+    jest.spyOn(rpc.Server.prototype, 'getTransaction').mockImplementation(
+      async (hash) =>
+        ({
+          status: 'NOT_FOUND',
+          txHash: hash,
+          latestLedger: 126,
+          oldestLedger: 100,
+        }) as rpc.Api.GetMissingTransactionResponse
+    );
+    const beforeSend = jest.fn();
+    await expect(
+      helper.submitTransaction(op, key, {
+        feeBudget: { inclusion: 5000, remaining: 10000 },
+        retrySimulation,
+        beforeSend,
+        prepareAuthForLedger: jest.fn(),
+      })
+    ).rejects.toBeInstanceOf(MissedLedger);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][0].fee).toBe('10000');
+    expect(beforeSend).toHaveBeenCalledTimes(1);
+    expect(rpc.Server.prototype.getFeeStats).not.toHaveBeenCalled();
+  });
+
+  it('never signs or broadcasts a fill when resources exhaust the fee cap', async () => {
+    const { helper, op, key, retrySimulation, simulate, send } = fixture();
+    simulate.mockResolvedValueOnce(simulated(9901));
+    const beforeSend = jest.fn();
+    await expect(
+      helper.submitTransaction(op, key, {
+        feeBudget: { inclusion: 1000, remaining: 10000 },
+        retrySimulation,
+        beforeSend,
+        prepareAuthForLedger: jest.fn(),
+      })
+    ).rejects.toBeInstanceOf(FeeLimitError);
+    expect(send).not.toHaveBeenCalled();
+    expect(beforeSend).not.toHaveBeenCalled();
+  });
+
+  it('deducts an automatic restoration before sizing the final transaction', async () => {
+    const { helper, op, key, simulate, send } = fixture();
+    simulate
+      .mockReset()
+      .mockResolvedValueOnce({
+        ...simulated(1000),
+        restorePreamble: {
+          minResourceFee: '2000',
+          transactionData: new SorobanDataBuilder().setResourceFee(2000),
+        },
+      })
+      .mockResolvedValueOnce(simulated(5000));
+    send.mockResolvedValueOnce({
+      status: 'PENDING',
+      hash: 'restore',
+    } as rpc.Api.SendTransactionResponse);
+    jest.spyOn(rpc.Server.prototype, 'getTransaction').mockResolvedValueOnce({
+      status: 'SUCCESS',
+      txHash: 'restore',
+      ledger: 124,
+      resultXdr: { toXDR: () => '' },
+    } as unknown as rpc.Api.GetSuccessfulTransactionResponse);
+    await expect(
+      helper.submitTransaction(op, key, {
+        feeBudget: { inclusion: 5000, remaining: 10000 },
+        beforeSend: jest.fn(),
+        prepareAuthForLedger: jest.fn(),
+      })
+    ).rejects.toThrow('mock send');
+    expect(send.mock.calls.map(([tx]) => tx.fee)).toEqual(['3000', '7000']);
   });
 
   it('polls the original hash on duplicate broadcast without sending a second time', async () => {

@@ -78,6 +78,8 @@ describe('validateAppConfig', () => {
 
   it('should return true for valid config with optional fields', () => {
     const config = buildConfig();
+    config.fallbackRpcURLs = ['https://rpc.example.com'];
+    config.liquidationFees = { profitBps: 50, maxInclusionFee: 50000, maxTransactionFee: 200000 };
     config.highBaseFee = 10000;
     config.baseFee = 5000;
     config.slippage = 0.02;
@@ -85,6 +87,53 @@ describe('validateAppConfig', () => {
     expect(validateAppConfig(config)).toBe(true);
     expect(config.slippage).toEqual(0.02);
     expect(config.minInterestValue).toEqual(50);
+  });
+
+  it('can initialize notifications before the collector loads the config directly', () => {
+    const config = { ...buildConfig(), notificationLevel: 'med' };
+    const originalEnv = process.env.NODE_ENV;
+    try {
+      process.env.NODE_ENV = 'production';
+      jest.isolateModules(() => {
+        jest.doMock('fs', () => ({
+          ...jest.requireActual('fs'),
+          readFileSync: () => JSON.stringify(config),
+        }));
+        jest.doMock('../../src/utils/logger', () => ({ logger: {} }));
+        const { NotificationLevel } = require('../../src/utils/notifier');
+        const { APP_CONFIG } = require('../../src/utils/config');
+        expect(APP_CONFIG.notificationLevel).toBe(NotificationLevel.MED);
+      });
+    } finally {
+      process.env.NODE_ENV = originalEnv;
+      jest.dontMock('../../src/utils/logger');
+      jest.dontMock('fs');
+    }
+  });
+
+  it('rejects invalid RPC providers and incomplete or unsafe fee bounds', () => {
+    for (const urls of [
+      ['http://localhost'],
+      [''],
+      ['file:///tmp/x'],
+      [false],
+      'https://example.com',
+    ]) {
+      expect(validateAppConfig({ ...buildConfig(), fallbackRpcURLs: urls })).toBe(false);
+    }
+    const valid = { profitBps: 100, maxInclusionFee: 5000, maxTransactionFee: 10000 };
+    for (const fees of [
+      null,
+      {},
+      { ...valid, profitBps: 10001 },
+      { ...valid, profitBps: -1 },
+      { ...valid, maxInclusionFee: 100.5 },
+      { ...valid, maxInclusionFee: 99 },
+      { ...valid, maxTransactionFee: 4999 },
+      { ...valid, maxTransactionFee: 2 ** 32 },
+    ]) {
+      expect(validateAppConfig({ ...buildConfig(), liquidationFees: fees })).toBe(false);
+    }
   });
 
   it('should require complete deployment bindings when the auction filler is configured', () => {

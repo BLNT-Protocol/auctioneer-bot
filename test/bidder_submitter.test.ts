@@ -28,6 +28,8 @@ import { inMemoryAuctioneerDb, mockPool, mockPoolOracle } from './helpers/mocks'
 import { stringify } from '../src/utils/json';
 import { Api } from '@stellar/stellar-sdk/rpc';
 import { APP_CONFIG } from '../src/utils/config';
+import { MissedLedger } from '../src/liquidation_settlement';
+import { FeeLimitError } from '../src/liquidation_fees';
 
 // Mock dependencies
 
@@ -101,6 +103,7 @@ describe('BidderSubmitter', () => {
     jest.clearAllMocks();
     mockedSorobanHelper.loadLatestLedger.mockResolvedValue(999);
     APP_CONFIG.auctionFillerAddress = undefined;
+    APP_CONFIG.liquidationFees = undefined;
     mockDb = inMemoryAuctioneerDb();
     jest.spyOn(mockDb, 'deleteAuctionEntry');
     jest.spyOn(mockDb, 'setFilledAuctionEntry');
@@ -256,6 +259,116 @@ describe('BidderSubmitter', () => {
       });
       return bid;
     }
+
+    const expired = {
+      status: Api.GetTransactionStatus.NOT_FOUND,
+      txHash: hash,
+      oldestLedger: 990,
+      latestLedger: 1000,
+      oldestLedgerCloseTime: 1,
+      latestLedgerCloseTime: 2,
+    } as Api.GetMissingTransactionResponse;
+
+    it('queues a fresh quote immediately after an accepted bid misses its ledger', async () => {
+      const bid = quotedLiquidation();
+      mockDb.setAuctionEntry(bid.auctionEntry);
+      bidderSubmitter.processing = true;
+      mockedSorobanHelper.submitTransaction.mockImplementationOnce(async (_, __, options) => {
+        options!.beforeSend!(hash, 1000);
+        throw new MissedLedger(expired);
+      });
+      await bidderSubmitter.submit(bid);
+      expect(mockDb.pendingLiquidationEntries()).toHaveLength(0);
+      expect(mockedSorobanHelper.lookupTransaction).not.toHaveBeenCalled();
+      expect(logger.info).toHaveBeenCalledWith(
+        expect.stringContaining('possible inclusion contention')
+      );
+      expect(bidderSubmitter.submissions).toHaveLength(1);
+      const next = bidderSubmitter.submissions[0].submission;
+      expect(next).toMatchObject({ expiredLedger: 1000 });
+      // A lagging provider cannot replay the old ledger.
+      await bidderSubmitter.submit(next);
+      expect(mockedSorobanHelper.submitTransaction).toHaveBeenCalledTimes(1);
+      mockedSorobanHelper.loadLatestLedger.mockResolvedValueOnce(1000);
+      mockedSorobanHelper.submitTransaction.mockImplementationOnce(async (_, __, options) => {
+        options!.beforeSend!('new-hash', 1001);
+        throw new Error('response unavailable');
+      });
+      await bidderSubmitter.submit(next);
+      expect(mockedCalcAuctionFill).toHaveBeenLastCalledWith(
+        expect.anything(),
+        expect.anything(),
+        1001,
+        mockedSorobanHelper,
+        mockDb
+      );
+      expect(mockDb.getPendingLiquidation(bid.auctionEntry)?.hash).toBe('new-hash');
+    });
+
+    it('reprices the live remainder after a competing fill, never a replacement', async () => {
+      const bid = await interrupted();
+      mockDb.setAuctionEntry(bid.auctionEntry);
+      bidderSubmitter.processing = true;
+      mockedSorobanHelper.lookupTransaction.mockResolvedValueOnce(expired);
+      mockedSorobanHelper.loadAuction.mockResolvedValueOnce(
+        new Auction(bid.auctionEntry.user_id, AuctionType.Liquidation, {
+          block: 800,
+          bid: new Map([['USD', 100n]]),
+          lot: new Map([['USD', 200n]]),
+        })
+      );
+      await bidderSubmitter.submit(bid);
+      expect(logger.info).toHaveBeenCalledWith(expect.stringContaining('competing fill observed'));
+      expect(bidderSubmitter.submissions).toHaveLength(1);
+      const fresh = bidderSubmitter.submissions[0].submission;
+      mockedSorobanHelper.loadLatestLedger.mockResolvedValueOnce(1001);
+      mockedSorobanHelper.loadAuction.mockResolvedValueOnce(
+        new Auction(bid.auctionEntry.user_id, AuctionType.Liquidation, {
+          block: 1001,
+          bid: new Map(),
+          lot: new Map(),
+        })
+      );
+      await bidderSubmitter.submit(fresh);
+      expect(mockedSorobanHelper.submitTransaction).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([null, 0, 1001])(
+      'keeps an unverified miss pending for oldest ledger %s',
+      async (oldestLedger) => {
+        const bid = quotedLiquidation();
+        mockDb.setAuctionEntry(bid.auctionEntry);
+        mockedSorobanHelper.submitTransaction.mockImplementationOnce(async (_, __, options) => {
+          options!.beforeSend!(hash, 1000);
+          throw new MissedLedger({
+            ...expired,
+            oldestLedger: oldestLedger as number,
+            latestLedger: 1100,
+          });
+        });
+        await bidderSubmitter.submit(bid);
+        expect(mockDb.getPendingLiquidation(bid.auctionEntry)?.hash).toBe(hash);
+        expect(bidderSubmitter.submissions).toHaveLength(0);
+      }
+    );
+
+    it('passes the configured liquidation fee cap and defers an unaffordable fill', async () => {
+      const bid = quotedLiquidation();
+      APP_CONFIG.liquidationFees = {
+        profitBps: 500,
+        maxInclusionFee: 3000,
+        maxTransactionFee: 10000,
+      };
+      mockedSorobanHelper.loadPoolOracle.mockResolvedValueOnce(mockPoolOracle);
+      mockedSorobanHelper.submitTransaction.mockRejectedValueOnce(new FeeLimitError('over cap'));
+      expect(await bidderSubmitter.submit(bid)).toBe(true);
+      expect(mockedSorobanHelper.submitTransaction.mock.calls[0][2]?.feeBudget).toEqual({
+        inclusion: 3000,
+        remaining: 10000,
+      });
+      expect(bidderSubmitter.isDeferred(bid.auctionEntry, 1000)).toBe(true);
+      expect(mockDb.pendingLiquidationEntries()).toHaveLength(0);
+    });
 
     it('recovers a missing response after restart and auction removal exactly once', async () => {
       const bid = await interrupted();

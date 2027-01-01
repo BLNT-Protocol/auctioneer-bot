@@ -4,6 +4,7 @@ import { AuctioneerDatabase } from './utils/db.js';
 import { logger } from './utils/logger.js';
 import { deadletterEvent, readEvent } from './utils/messages.js';
 import { SorobanHelper } from './utils/soroban_helper.js';
+import { useRpc } from './utils/rpc_source.js';
 import { WorkHandler } from './work_handler.js';
 import { WorkSubmitter } from './work_submitter.js';
 
@@ -13,6 +14,7 @@ async function main() {
   const oracleHistory = new OracleHistory(0.025);
 
   process.on('message', async (message: any) => {
+    if (message?.type === 'rpc') return useRpc(message.index);
     let appEvent = readEvent(message);
     if (appEvent) {
       try {

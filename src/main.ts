@@ -1,16 +1,20 @@
-import { rpc } from '@stellar/stellar-sdk';
 import { fork } from 'child_process';
 import { runCollector } from './collector.js';
 import { EventType, OracleScanEvent, PriceUpdateEvent, UserRefreshEvent } from './events.js';
 import { PoolEventHandler } from './pool_event_handler.js';
-import { APP_CONFIG } from './utils/config.js';
 import { AuctioneerDatabase } from './utils/db.js';
 import { logger } from './utils/logger.js';
 import { sendEvent } from './utils/messages.js';
 import { SorobanHelper } from './utils/soroban_helper.js';
+import { RpcSource, useRpc } from './utils/rpc_source.js';
 import { validateBot } from './validation.js';
 
 async function main() {
+  const source = new RpcSource();
+  let { index } = await source.select();
+  useRpc(index);
+  await validateBot(new SorobanHelper());
+
   // spawn child processes
   const worker = fork('./lib/worker.js', [], { env: { ...process.env, PROCESS_NAME: 'worker' } });
   const bidder = fork('./lib/bidder.js', [], { env: { ...process.env, PROCESS_NAME: 'bidder' } });
@@ -18,7 +22,19 @@ async function main() {
   let collectorInterval: NodeJS.Timeout | null = null;
 
   const db = AuctioneerDatabase.connect();
-  const stellarRpc = new rpc.Server(APP_CONFIG.rpcURL, { allowHttp: true });
+  function publishRpc(selected: number) {
+    index = selected;
+    useRpc(index);
+    worker.send({ type: 'rpc', index });
+    bidder.send({ type: 'rpc', index });
+  }
+  publishRpc(index);
+  bidder.on('message', (message: any) => {
+    if (message?.type === 'rpcFailure' && message.index === index) {
+      logger.warn(`Bidder reported RPC failure for provider ${index}`);
+      source.temporarilyAvoid(index);
+    }
+  });
 
   function shutdown(fromChild: boolean = false) {
     console.log('Shutting down auctioneer...');
@@ -75,12 +91,6 @@ async function main() {
 
   console.log('Auctioneer started successfully.');
 
-  console.log('Validating bot against rpc...');
-
-  await validateBot(new SorobanHelper());
-
-  console.log('Bot validation complete.');
-
   // update price on startup
   const priceEvent: PriceUpdateEvent = {
     type: EventType.PRICE_UPDATE,
@@ -105,9 +115,15 @@ async function main() {
   console.log('Collector polling for events...');
   while (!shutdownExpected) {
     try {
-      let sorobanHelper = new SorobanHelper();
-      let poolEventHandler = new PoolEventHandler(db, sorobanHelper, worker);
-      await runCollector(worker, bidder, db, stellarRpc, poolEventHandler);
+      const head = await source.select();
+      if (head.index !== index) publishRpc(head.index);
+      const poolEventHandler = new PoolEventHandler(db, new SorobanHelper(), worker);
+      try {
+        await runCollector(worker, bidder, db, head.server, poolEventHandler, head.ledger);
+      } catch (error) {
+        source.temporarilyAvoid(index);
+        throw error;
+      }
     } catch (e: any) {
       logger.error(`Error in collector`, e);
     }

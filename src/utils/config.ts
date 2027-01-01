@@ -1,7 +1,7 @@
 import { Keypair } from '@stellar/stellar-sdk';
 import { readFileSync } from 'fs';
 import { parse } from './json.js';
-import { NotificationLevel } from './notifier.js';
+import { NotificationLevel } from './notification_level.js';
 
 export enum PriceSourceType {
   BINANCE = 'binance',
@@ -45,9 +45,17 @@ export interface PoolConfig {
   supportedLot: string[];
 }
 
+export interface LiquidationFees {
+  profitBps: number;
+  maxInclusionFee: number;
+  maxTransactionFee: number;
+}
+
 export interface AppConfig {
   name: string;
   rpcURL: string;
+  fallbackRpcURLs?: string[];
+  liquidationFees?: LiquidationFees;
   networkPassphrase: string;
   backstopAddress: string;
   usdcAddress: string;
@@ -89,6 +97,26 @@ if (process.env.NODE_ENV !== 'test') {
 
 export { APP_CONFIG };
 
+function validRpcURL(value: unknown): boolean {
+  if (typeof value !== 'string' || !URL.canParse(value)) return false;
+  const url = new URL(value);
+  return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.hash;
+}
+
+function validLiquidationFees(fees: LiquidationFees): boolean {
+  return (
+    !!fees &&
+    Number.isSafeInteger(fees.profitBps) &&
+    fees.profitBps >= 0 &&
+    fees.profitBps <= 10000 &&
+    Number.isSafeInteger(fees.maxInclusionFee) &&
+    fees.maxInclusionFee >= 100 &&
+    Number.isSafeInteger(fees.maxTransactionFee) &&
+    fees.maxTransactionFee >= fees.maxInclusionFee &&
+    fees.maxTransactionFee <= 0xffffffff
+  );
+}
+
 export function validateAppConfig(config: any): boolean {
   if (typeof config !== 'object' || config === null) {
     return false;
@@ -108,7 +136,13 @@ export function validateAppConfig(config: any): boolean {
 
   if (
     typeof config.name !== 'string' ||
-    typeof config.rpcURL !== 'string' ||
+    !validRpcURL(config.rpcURL) ||
+    (config.fallbackRpcURLs !== undefined &&
+      (!Array.isArray(config.fallbackRpcURLs) ||
+        !config.fallbackRpcURLs.every(validRpcURL) ||
+        new Set([config.rpcURL, ...config.fallbackRpcURLs]).size !==
+          config.fallbackRpcURLs.length + 1)) ||
+    (config.liquidationFees !== undefined && !validLiquidationFees(config.liquidationFees)) ||
     typeof config.networkPassphrase !== 'string' ||
     typeof config.backstopAddress !== 'string' ||
     typeof config.usdcAddress !== 'string' ||
@@ -130,7 +164,8 @@ export function validateAppConfig(config: any): boolean {
     (config.slackWebhook !== undefined && typeof config.slackWebhook !== 'string') ||
     (config.discordWebhook !== undefined && typeof config.discordWebhook !== 'string') ||
     (config.highBaseFee !== undefined && typeof config.highBaseFee !== 'number') ||
-    (config.baseFee !== undefined && typeof config.baseFee !== 'number')
+    (config.baseFee !== undefined &&
+      (!Number.isSafeInteger(config.baseFee) || config.baseFee < 0 || config.baseFee > 0xffffffff))
   ) {
     console.log('Invalid app config');
     return false;

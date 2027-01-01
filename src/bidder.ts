@@ -6,6 +6,7 @@ import { AuctioneerDatabase, AuctionType } from './utils/db.js';
 import { logger } from './utils/logger.js';
 import { readEvent } from './utils/messages.js';
 import { SorobanHelper } from './utils/soroban_helper.js';
+import { useRpc } from './utils/rpc_source.js';
 
 export interface OngoingAuction {
   auctionType: AuctionType;
@@ -17,10 +18,18 @@ async function main() {
   const db = AuctioneerDatabase.connect();
   const submissionQueue = new BidderSubmitter(db);
   const monitor = new LiquidationMonitor();
-  submissionQueue.recoverPendingLiquidations();
-  submissionQueue.recoverPendingClaims();
+  let initialized = false;
 
   process.on('message', async (message: any) => {
+    if (message?.type === 'rpc') {
+      useRpc(message.index);
+      if (!initialized) {
+        initialized = true;
+        submissionQueue.recoverPendingLiquidations();
+        submissionQueue.recoverPendingClaims();
+      }
+      return;
+    }
     let appEvent = readEvent(message);
     if (appEvent) {
       try {
