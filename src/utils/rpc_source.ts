@@ -1,4 +1,5 @@
-import { rpc } from '@stellar/stellar-sdk';
+import type { Network } from '@blnt-protocol/blnt-sdk';
+import { rpc, type xdr } from '@stellar/stellar-sdk';
 import { APP_CONFIG } from './config.js';
 import { logger } from './logger.js';
 import { NotificationLevel, sendNotification } from './notifier.js';
@@ -25,6 +26,22 @@ export function reportRpcFailure(url: string): void {
   if (APP_CONFIG.fallbackRpcURLs?.length && url === activeRpcURL() && process.connected) {
     process.send?.({ type: 'rpcFailure', index: activeIndex });
   }
+}
+
+export async function trackRpcRequest<T>(url: string, request: Promise<T>): Promise<T> {
+  try {
+    return await request;
+  } catch (error) {
+    reportRpcFailure(url);
+    throw error;
+  }
+}
+
+// Track the RPC call itself. Empty entries and local decoding errors are
+// handled by the auction, pool and user loaders without changing providers.
+export function readLedgerEntries(network: Network, ...keys: xdr.LedgerKey[]) {
+  const server = new rpc.Server(network.rpc, network.opts);
+  return trackRpcRequest(network.rpc, server.getLedgerEntries(...keys));
 }
 
 interface Head {

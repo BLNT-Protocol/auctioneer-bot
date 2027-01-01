@@ -31,7 +31,13 @@ import { MissedLedger } from '../liquidation_settlement.js';
 import { APP_CONFIG } from './config.js';
 import { bindTransactionToNextLedger, PrepareAuthForLedger } from './ledger_auth.js';
 import { logger } from './logger.js';
-import { activeRpcURL, reportRpcFailure, rpcOptions } from './rpc_source.js';
+import {
+  activeRpcURL,
+  readLedgerEntries,
+  reportRpcFailure,
+  rpcOptions,
+  trackRpcRequest,
+} from './rpc_source.js';
 import { loadPoolUserV3, loadPoolV3 } from './pool_v3.js';
 
 export interface PoolUserEst {
@@ -82,13 +88,8 @@ export class SorobanHelper {
     this.feeLevel = feeLevel;
   }
 
-  private async rpcRequest<T>(request: Promise<T>): Promise<T> {
-    try {
-      return await request;
-    } catch (error) {
-      reportRpcFailure(this.network.rpc);
-      throw error;
-    }
+  private rpcRequest<T>(request: Promise<T>): Promise<T> {
+    return trackRpcRequest(this.network.rpc, request);
   }
 
   async loadLatestLedger(): Promise<number> {
@@ -140,7 +141,7 @@ export class SorobanHelper {
         return cachedOracle;
       }
       const pool = await this.loadPool(poolId);
-      const oracle = await pool.loadOracle();
+      const oracle = await this.rpcRequest(pool.loadOracle());
       this.oracle_cache.set(poolId, oracle);
       return oracle;
     } catch (e: any) {
@@ -174,12 +175,11 @@ export class SorobanHelper {
       if (auctionType !== 0) {
         return await this.simAuction(poolId, userId, auctionType);
       }
-      const stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
       const ledgerKey = AuctionData.ledgerKey(poolId, {
         auct_type: auctionType,
         user: userId,
       });
-      const ledgerData = await stellarRpc.getLedgerEntries(ledgerKey);
+      const ledgerData = await readLedgerEntries(this.network, ledgerKey);
       if (ledgerData.entries.length === 0) {
         return undefined;
       }
@@ -409,7 +409,7 @@ export class SorobanHelper {
       .addOperation(op)
       .build();
     let stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
-    return await stellarRpc.simulateTransaction(tx);
+    return this.rpcRequest(stellarRpc.simulateTransaction(tx));
   }
 
   /**
@@ -448,7 +448,6 @@ export class SorobanHelper {
     spender: string
   ): Promise<{ expiration_ledger: number; amount: bigint }> {
     try {
-      const stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
       const res: xdr.ScVal[] = [
         xdr.ScVal.scvSymbol('Allowance'),
         xdr.ScVal.scvMap([
@@ -469,7 +468,7 @@ export class SorobanHelper {
           durability: xdr.ContractDataDurability.temporary,
         })
       );
-      const ledgerData = await stellarRpc.getLedgerEntries(ledgerKey);
+      const ledgerData = await readLedgerEntries(this.network, ledgerKey);
 
       if (ledgerData.entries.length !== 1) {
         return {
@@ -515,7 +514,7 @@ export class SorobanHelper {
         .build();
       let stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
 
-      let result = await stellarRpc.simulateTransaction(tx);
+      let result = await this.rpcRequest(stellarRpc.simulateTransaction(tx));
       if (rpc.Api.isSimulationSuccess(result) && result.result?.retval) {
         return scValToNative(result.result.retval);
       } else {
@@ -657,7 +656,7 @@ export class SorobanHelper {
       this.feeLevel === 'high'
         ? (APP_CONFIG.highBaseFee ?? 10000).toString()
         : (APP_CONFIG.baseFee ?? 5000).toString();
-    const account = await stellarRpc.getAccount(keypair.publicKey());
+    const account = await this.rpcRequest(stellarRpc.getAccount(keypair.publicKey()));
     const tx = new TransactionBuilder(account, {
       networkPassphrase: this.network.passphrase,
       fee: fee,
