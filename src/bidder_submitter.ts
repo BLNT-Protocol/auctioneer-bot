@@ -7,7 +7,7 @@ import {
 } from './liquidation_settlement.js';
 import { calculateAuctionFill } from './auction.js';
 import { prepareInterestBid } from './bid_token.js';
-import { getFillerAvailableBalances, managePositions } from './filler.js';
+import { canFillerBid, getFillerAvailableBalances, managePositions } from './filler.js';
 import { APP_CONFIG } from './utils/config.js';
 import { AuctioneerDatabase, AuctionEntry, AuctionType, PendingClaimEntry } from './utils/db.js';
 import { auctionTypeName, PROTOCOL_FEE_AUCTION_TYPE } from './utils/auction_type.js';
@@ -141,12 +141,11 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
    * @param auctionEntry - The auction entry to check
    */
   containsPrepare(auctionEntry: AuctionEntry): boolean {
+    const key = this.auctionKey(auctionEntry);
     return this.submissions.some(
       ({ submission }) =>
         submission.type === BidderSubmissionType.PREPARE &&
-        submission.auctionEntry.pool_id === auctionEntry.pool_id &&
-        submission.auctionEntry.auction_type === auctionEntry.auction_type &&
-        submission.auctionEntry.user_id === auctionEntry.user_id
+        this.auctionKey(submission.auctionEntry) === key
     );
   }
 
@@ -211,6 +210,25 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
     }
   }
 
+  private async loadQueuedAuction(sorobanHelper: SorobanHelper, entry: AuctionEntry) {
+    const auction = await sorobanHelper.loadAuction(
+      entry.pool_id,
+      entry.user_id,
+      entry.auction_type
+    );
+    // An interest tier can rotate while a preparation or fill waits in the queue.
+    // Only the original auction may use this quote, and both sides must still be supported.
+    if (
+      entry.auction_type === AuctionType.Interest &&
+      (!auction ||
+        auction.data.block !== entry.start_block ||
+        !canFillerBid(entry.pool_id, auction.data))
+    ) {
+      return undefined;
+    }
+    return auction;
+  }
+
   async submitBid(sorobanHelper: SorobanHelper, auctionBid: AuctionBid): Promise<boolean> {
     const entry = auctionBid.auctionEntry;
     let ledger = 0;
@@ -220,11 +238,7 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
       if (this.isDeferred(entry, ledger)) return true;
       const nextLedger = ledger + 1;
 
-      const auction = await sorobanHelper.loadAuction(
-        entry.pool_id,
-        entry.user_id,
-        entry.auction_type
-      );
+      const auction = await this.loadQueuedAuction(sorobanHelper, entry);
 
       if (
         entry.auction_type === AuctionType.Liquidation &&
@@ -490,11 +504,7 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
         // too late to prepare ahead of the fill - the bid submission prepares itself
         return true;
       }
-      const auction = await sorobanHelper.loadAuction(
-        prep.auctionEntry.pool_id,
-        prep.auctionEntry.user_id,
-        prep.auctionEntry.auction_type
-      );
+      const auction = await this.loadQueuedAuction(sorobanHelper, prep.auctionEntry);
       if (auction === undefined) {
         return true;
       }

@@ -36,7 +36,11 @@ jest.mock('../src/utils/db');
 jest.mock('../src/utils/soroban_helper');
 jest.mock('../src/auction');
 jest.mock('../src/utils/notifier');
-jest.mock('../src/filler');
+jest.mock('../src/filler', () => ({
+  ...jest.requireActual('../src/filler'),
+  getFillerAvailableBalances: jest.fn(),
+  managePositions: jest.fn(),
+}));
 jest.mock('../src/bid_token');
 jest.mock('../src/utils/soroban_helper');
 
@@ -765,6 +769,40 @@ describe('BidderSubmitter', () => {
         expect(mockedSorobanHelper.submitTransaction).not.toHaveBeenCalled();
       });
 
+      async function expectSkippedInterestAuction() {
+        mockedSorobanHelper.loadLatestLedger.mockResolvedValueOnce(990);
+        await expect(bidderSubmitter.submit(prep)).resolves.toBe(true);
+        await expect(bidderSubmitter.submit(submission)).resolves.toBe(true);
+
+        expect(mockedCalcAuctionFill).not.toHaveBeenCalled();
+        expect(mockedPrepareInterestBid).not.toHaveBeenCalled();
+        expect(mockedSorobanHelper.submitTransaction).not.toHaveBeenCalled();
+      }
+
+      it('discards queued work when the interest auction is gone', async () => {
+        mockedSorobanHelper.loadAuction.mockResolvedValue(undefined);
+        await expectSkippedInterestAuction();
+      });
+
+      it('discards queued work even when the replacement has the same supported assets', async () => {
+        mockedSorobanHelper.loadAuction.mockResolvedValue(
+          new Auction(backstop, AuctionType.Interest, { ...auction.data, block: 990 })
+        );
+        await expectSkippedInterestAuction();
+      });
+
+      it.each(['supportedBid', 'supportedLot'] as const)(
+        'checks %s on the live auction before preparing or filling',
+        async (field) => {
+          const restriction = jest.replaceProperty(APP_CONFIG.pools[0], field, ['other']);
+          try {
+            await expectSkippedInterestAuction();
+          } finally {
+            restriction.restore();
+          }
+        }
+      );
+
       it('skips preparation once the fill block is next', async () => {
         mockedSorobanHelper.loadLatestLedger.mockResolvedValue(999);
 
@@ -782,11 +820,20 @@ describe('BidderSubmitter', () => {
         expect(mockedPrepareInterestBid).not.toHaveBeenCalled();
       });
 
-      it('retries if preparation fails', async () => {
+      it('retries a transient failure but stops if the interest tier rotates before retry', async () => {
         mockedSorobanHelper.loadLatestLedger.mockResolvedValue(990);
-        mockedPrepareInterestBid.mockRejectedValue(new Error('approve failed'));
-
+        mockedPrepareInterestBid.mockRejectedValueOnce(new Error('approve failed'));
         await expect(bidderSubmitter.submit(prep)).resolves.toBe(false);
+
+        mockedSorobanHelper.loadAuction.mockResolvedValue(
+          new Auction(backstop, AuctionType.Interest, {
+            ...auction.data,
+            block: 991,
+            bid: new Map([[APP_CONFIG.usdcAddress, 100_0000000n]]),
+          })
+        );
+        await expect(bidderSubmitter.submit(prep)).resolves.toBe(true);
+        expect(mockedPrepareInterestBid).toHaveBeenCalledTimes(1);
       });
 
       it('detects a queued preparation for the auction', () => {
@@ -794,6 +841,9 @@ describe('BidderSubmitter', () => {
           { retries: 2, timestamp: 0, minRetryTimeout: 1000, submission: prep },
         ];
         expect(bidderSubmitter.containsPrepare(submission.auctionEntry)).toBe(true);
+        expect(
+          bidderSubmitter.containsPrepare({ ...submission.auctionEntry, start_block: 990 })
+        ).toBe(false);
         expect(bidderSubmitter.containsAuction(submission.auctionEntry)).toBe(false);
         expect(
           bidderSubmitter.containsPrepare({ ...submission.auctionEntry, user_id: 'other' })
