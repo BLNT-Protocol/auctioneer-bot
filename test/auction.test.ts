@@ -33,7 +33,11 @@ import { expectRelApproxEqual } from './helpers/utils.js';
 
 jest.mock('../src/utils/soroban_helper.js');
 jest.mock('../src/filler.js');
-jest.mock('../src/bid_token.js');
+jest.mock('../src/bid_token.js', () => ({
+  ...jest.requireActual('../src/bid_token.js'),
+  valueTierTokenBid: jest.fn(),
+  valueTierTokenLot: jest.fn(),
+}));
 jest.mock('../src/utils/auction_filler.js');
 jest.mock('../src/utils/config.js', () => {
   return {
@@ -161,7 +165,7 @@ describe('auctions', () => {
       );
     });
 
-    it('calcs fill for interest auction and delays block to fully fill', async () => {
+    it('delays an interest fill until USDC covers the buffered simulation bid', async () => {
       let nextLedger = MOCK_LEDGER + 1;
       let auction = new Auction(BACKSTOP, AuctionType.Interest, {
         lot: new Map<string, bigint>([
@@ -194,11 +198,13 @@ describe('auctions', () => {
           amount: 100n,
         },
       ];
-      expect(fill.block).toEqual(MOCK_LEDGER + 283 + 19);
+      // With no tier tokens held, the buffered purchase including slippage costs
+      // 200.38 USDC at age 302 and 198.36 USDC at age 303.
+      expect(fill.block).toEqual(MOCK_LEDGER + 303);
       expect(fill.percent).toEqual(100);
       expect(fill.requests).toEqual(expectedRequests);
       expectRelApproxEqual(fill.lotValue, 260.5722, 0.005);
-      expectRelApproxEqual(fill.bidValue, 196.1999, 0.005);
+      expectRelApproxEqual(fill.bidValue, 194.1979, 0.005);
     });
 
     it('calcs fill for interest auction and delays tell block 400 if no usdc', async () => {
@@ -254,7 +260,12 @@ describe('auctions', () => {
       // the bid is due one ledger earlier in simulation, plus the 0.1% buffer when preparing the bid
       const BID_WITH_BUFFER = (((FULL_BID * 118n) / 200n) * 1001n) / 1000n + 1n;
 
-      const calcFill = async (balances: [string, bigint][], bidToken: string = TIER_TOKEN) => {
+      const calcFill = async (
+        balances: [string, bigint][],
+        bidToken: string = TIER_TOKEN,
+        nextAge = 1,
+        fullBid = FULL_BID
+      ) => {
         const auction = new Auction(BACKSTOP, AuctionType.Interest, {
           lot: new Map<string, bigint>([
             [XLM, FixedMath.toFixed(120)],
@@ -262,7 +273,7 @@ describe('auctions', () => {
             [EURC, FixedMath.toFixed(34)],
             [AQUA, FixedMath.toFixed(2500)],
           ]),
-          bid: new Map<string, bigint>([[bidToken, FULL_BID]]),
+          bid: new Map<string, bigint>([[bidToken, fullBid]]),
           block: MOCK_LEDGER,
         });
         mockedGetFillerProfitPct.mockReturnValue(0.1);
@@ -270,7 +281,7 @@ describe('auctions', () => {
         const fill = await calculateAuctionFill(
           poolConfig,
           auction,
-          MOCK_LEDGER + 1,
+          MOCK_LEDGER + nextAge,
           mockedSorobanHelper,
           db
         );
@@ -280,6 +291,35 @@ describe('auctions', () => {
       afterEach(() => {
         delete APP_CONFIG.auctionFillerAddress;
       });
+
+      it('keeps a profitable early fill after preparation spends the remaining USDC', async () => {
+        mockedValueTierTokenBid.mockResolvedValue(100);
+        const target = await calcFill([[USDC, FixedMath.toFixed(1000)]]);
+        expect(target).toBeLessThan(200);
+        const prepared = FULL_BID + FULL_BID / 1000n + 1n;
+        const balances: [string, bigint][] = [
+          [USDC, 0n],
+          [TIER_TOKEN, prepared],
+        ];
+        expect(await calcFill(balances)).toBe(target);
+        expect(await calcFill(balances, TIER_TOKEN, target)).toBe(target);
+        expect(await calcFill([[TIER_TOKEN, prepared - 1n]])).toBeGreaterThan(target);
+      });
+
+      it.each([200, 201, 202, 283])(
+        'uses the exact buffered simulation bid for a fill at age %i',
+        async (age) => {
+          mockedValueTierTokenBid.mockResolvedValue(100);
+          // An odd base amount exercises the pool's upward rounding on the declining bid.
+          const fullBid = FULL_BID + 1n;
+          const numerator = BigInt(Math.min(200, 401 - age));
+          const simulationBid = (fullBid * numerator + 199n) / 200n;
+          const required = simulationBid + simulationBid / 1000n + 1n;
+          const plan = (held: bigint) => calcFill([[TIER_TOKEN, held]], TIER_TOKEN, age, fullBid);
+          expect(await plan(required)).toBe(age);
+          expect(await plan(required - 1n)).toBeGreaterThan(age);
+        }
+      );
 
       it('does not delay without USDC if the held tokens cover the bid', async () => {
         expect(

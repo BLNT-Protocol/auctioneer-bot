@@ -7,7 +7,7 @@ import {
   Request,
   RequestType,
 } from '@blnt-protocol/blnt-sdk';
-import { valueTierTokenBid, valueTierTokenLot } from './bid_token.js';
+import { bufferedInterestBid, valueTierTokenBid, valueTierTokenLot } from './bid_token.js';
 import { getFillerAvailableBalances, getFillerProfitPct } from './filler.js';
 import { APP_CONFIG, PoolConfig } from './utils/config.js';
 import { AuctioneerDatabase } from './utils/db.js';
@@ -73,24 +73,6 @@ export async function calculateAuctionFill(
  */
 function usesHeldBidTokens(auction: Auction): boolean {
   return auction.type === AuctionType.Interest && APP_CONFIG.auctionFillerAddress === undefined;
-}
-
-/**
- * Get the portion of an interest auction's full bid the filler can pay with the bid token it holds,
- * where 1 is the full bid. A bid of USDC is excluded, as it is covered by the USDC balance.
- *
- * A small margin is held back, as the fill is simulated one ledger before it lands, where the bid is
- * 0.5% of the full bid larger, and `prepareInterestBid` adds a 0.1% buffer.
- */
-function getHeldBidScalar(auction: Auction, fillerBalances: Map<string, bigint>): number {
-  // interest auctions are bid on with a single token
-  const [bidToken, bidAmount] = Array.from(auction.data.bid.entries())[0] ?? [];
-  if (bidToken === undefined || bidToken === APP_CONFIG.usdcAddress || !bidAmount) {
-    return 0;
-  }
-  const margin = bidAmount / 200n + bidAmount / 1000n + 2n;
-  const held = (fillerBalances.get(bidToken) ?? 0n) - margin;
-  return held > 0n ? Number(held) / Number(bidAmount) : 0;
 }
 
 /**
@@ -172,11 +154,18 @@ export async function calculateBlockFillAndPercent(
   // filler waits until they can fully fill the interest auction
   if (auction.type === AuctionType.Interest || auction.type === PROTOCOL_FEE_AUCTION) {
     const usdcBalance = FixedMath.toFloat(fillerBalances.get(APP_CONFIG.usdcAddress) ?? 0n, 7);
-    // only the part of the bid not covered by bid tokens the filler already holds is bought with USDC
-    const heldBidScalar = usesHeldBidTokens(auction)
-      ? getHeldBidScalar(auction, fillerBalances)
-      : 0;
-    const usdcMaxIn = auctionValue.bidValue * Math.max(0, bidScalar - heldBidScalar) * 1.01; // allow for 1% slippage from mint price
+    let purchaseScalar = bidScalar;
+    if (usesHeldBidTokens(auction)) {
+      // A direct USDC bid is already covered by usdcBalance. For other tier tokens,
+      // subtract inventory in base units before estimating the cost of the shortfall.
+      const [token, fullBid] = auction.data.bid.entries().next().value ?? [];
+      if (token && token !== APP_CONFIG.usdcAddress && fullBid > 0n) {
+        const required = bufferedInterestBid(auction, fillPercent, scaledAuction.scaleBlock);
+        const shortfall = (required.get(token) ?? 0n) - (fillerBalances.get(token) ?? 0n);
+        purchaseScalar = shortfall > 0n ? Number(shortfall) / Number(fullBid) : 0;
+      }
+    }
+    const usdcMaxIn = auctionValue.bidValue * purchaseScalar * 1.01; // allow for 1% slippage
     if (usdcMaxIn > usdcBalance) {
       const additionalUsdcNeeded = usdcMaxIn - usdcBalance;
       const usdcStepSize = auctionValue.bidValue / 200;

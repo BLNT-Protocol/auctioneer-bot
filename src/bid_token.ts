@@ -26,13 +26,23 @@ export type TierTokenRoute =
   // `depositToken` is the comet's underlying token the filler deposits (either USDC or XLM)
   | { kind: TierTokenKind.COMET; depositToken: string };
 
-// LP token amounts acquired include a small buffer to account for rounding
+// Bid token amounts include a small buffer to account for rounding.
 const BID_BUFFER_DIVISOR = 1000n;
 // approvals for the backstop are short lived, so unused allowances expire quickly
 const APPROVAL_LEDGERS = 1000;
 
-function addBidBuffer(amount: bigint): bigint {
-  return amount + amount / BID_BUFFER_DIVISOR + 1n;
+/** Tokens needed to simulate a fill on the last closed ledger, including the acquisition buffer. */
+export function bufferedInterestBid(
+  auction: Auction,
+  percent: number,
+  fillLedger: number
+): Map<string, bigint> {
+  const [simulated] = auction.scale(Math.max(auction.data.block, fillLedger - 1), percent);
+  const bid = new Map<string, bigint>();
+  for (const [token, amount] of simulated.data.bid) {
+    if (amount > 0n) bid.set(token, amount + amount / BID_BUFFER_DIVISOR + 1n);
+  }
+  return bid;
 }
 
 export function getXlmAddress(): string {
@@ -173,19 +183,11 @@ export async function prepareInterestBid(
   db: AuctioneerDatabase,
   approvalLead: number = 0
 ): Promise<void> {
-  // The fill is simulated against the last closed ledger, one before the earliest it can land in.
-  // The bid decays each ledger, so it is larger there, and the simulation fails if the filler's
-  // balance or allowance only covers the bid at the fill ledger.
-  const simLedger = Math.max(ledger - 1, auction.data.block);
-  const approvalLedger = Math.max(simLedger - approvalLead, auction.data.block);
-  const [simAuction] = auction.scale(simLedger, percent);
-  const [approvalAuction] = auction.scale(approvalLedger, percent);
-  for (const [token, amount] of simAuction.data.bid) {
-    if (amount <= 0n) {
-      continue;
-    }
-    const bidAmount = addBidBuffer(amount);
-    const approvalAmount = addBidBuffer(approvalAuction.data.bid.get(token) ?? amount);
+  const bid = bufferedInterestBid(auction, percent, ledger);
+  const approval =
+    approvalLead > 0 ? bufferedInterestBid(auction, percent, ledger - approvalLead) : bid;
+  for (const [token, bidAmount] of bid) {
+    const approvalAmount = approval.get(token) ?? bidAmount;
     const poolOracle = await sorobanHelper.loadPoolOracle(poolId);
     await acquireTierToken(token, bidAmount, poolOracle, db, sorobanHelper);
     await approveBackstop(token, approvalAmount, sorobanHelper);
