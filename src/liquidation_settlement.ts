@@ -1,5 +1,6 @@
 import {
   Auction,
+  AuctionData,
   AuctionType,
   ContractErrorType,
   PoolContractV2,
@@ -142,12 +143,7 @@ export function liquidationOptions(
       const revised = await completeLiquidation(helper, config, auction, ledger, requests);
       if (!revised) return undefined;
       const current = await helper.loadAuction(config.poolAddress, auction.user, auction.type);
-      if (
-        !current ||
-        current.data.block !== auction.data.block ||
-        !sameSide(current.data.bid, auction.data.bid) ||
-        !sameSide(current.data.lot, auction.data.lot)
-      ) {
+      if (liquidationState(auction.data, current?.data) !== 'unchanged') {
         throw new RequoteLiquidation();
       }
       const owner = APP_CONFIG.fillerKeypair.publicKey();
@@ -159,6 +155,15 @@ export function liquidationOptions(
       });
     },
   };
+}
+
+// Compare the stored amounts, never the time-scaled execution quote.
+export function liquidationState(previous: AuctionData, current?: AuctionData) {
+  if (!current) return 'closed';
+  if (current.block !== previous.block) return 'replaced';
+  return sameSide(previous.bid, current.bid) && sameSide(previous.lot, current.lot)
+    ? 'unchanged'
+    : 'partial fill';
 }
 
 function sameSide(a: Map<string, bigint>, b: Map<string, bigint>): boolean {

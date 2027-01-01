@@ -1,3 +1,5 @@
+import type { AuctionData } from '@blnt-protocol/blnt-sdk';
+import type { AuctionFill } from '../auction.js';
 import Database, { RunResult } from 'better-sqlite3';
 import { parse, stringify } from './json.js';
 import { logger } from './logger.js';
@@ -81,6 +83,19 @@ export interface FilledAuctionEntry {
   fill_block: number;
   // The timestamp (in s since epoch) the auction was filled
   timestamp: number;
+}
+
+export interface PendingLiquidation {
+  hash: string;
+  ledger: number;
+  network: string;
+  entry: AuctionEntry;
+  data: AuctionData;
+  fill: Omit<AuctionFill, 'requests'>;
+}
+
+export function auctionKey(entry: AuctionEntry): string {
+  return [entry.pool_id, entry.user_id, entry.auction_type, entry.start_block].join(':');
 }
 
 export interface PendingClaimEntry {
@@ -530,6 +545,36 @@ export class AuctioneerDatabase {
       logger.error(`Error setting filled auction entry: ${error}`);
       throw error;
     }
+  }
+
+  savePendingLiquidation(attempt: PendingLiquidation): void {
+    // Never overwrite a hash whose outcome has not yet been determined.
+    this.db
+      .prepare('INSERT INTO pending_liquidations (id, tx_hash, payload) VALUES (?, ?, ?)')
+      .run(auctionKey(attempt.entry), attempt.hash, stringify(attempt));
+  }
+
+  getPendingLiquidation(entry: AuctionEntry): PendingLiquidation | undefined {
+    const row = this.db
+      .prepare('SELECT payload FROM pending_liquidations WHERE id = ?')
+      .get(auctionKey(entry)) as { payload: string } | undefined;
+    return row && parse<PendingLiquidation>(row.payload);
+  }
+
+  pendingLiquidationEntries(): AuctionEntry[] {
+    const rows = this.db.prepare('SELECT payload FROM pending_liquidations').all() as {
+      payload: string;
+    }[];
+    return rows.map((row) => parse<PendingLiquidation>(row.payload).entry);
+  }
+
+  resolveLiquidation(hash: string, fill?: FilledAuctionEntry): boolean {
+    return this.db.transaction(() => {
+      if (!this.db.prepare('DELETE FROM pending_liquidations WHERE tx_hash = ?').run(hash).changes)
+        return false;
+      if (fill) this.setFilledAuctionEntry(fill);
+      return true;
+    })();
   }
 
   //********** Pending Atomic Claim Table **********//

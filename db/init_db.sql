@@ -71,3 +71,10 @@ CREATE TABLE IF NOT EXISTS pending_claims (
     assets JSON NOT NULL
 );
 
+-- Signed, single-ledger liquidation attempts. Never store the signed envelope.
+CREATE TABLE IF NOT EXISTS pending_liquidations (
+    id TEXT PRIMARY KEY NOT NULL,
+    tx_hash TEXT UNIQUE NOT NULL,
+    payload JSON NOT NULL
+);
+

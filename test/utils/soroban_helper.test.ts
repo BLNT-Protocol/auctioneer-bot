@@ -92,16 +92,83 @@ describe('SorobanHelper simulation retry', () => {
       result: { auth: [], retval: nativeToScVal(1n) },
     });
     const prepareAuthForLedger = jest.fn();
+    const beforeSend = jest.fn();
     await expect(
-      helper.submitTransaction(op, key, { retrySimulation, prepareAuthForLedger })
+      helper.submitTransaction(op, key, { retrySimulation, prepareAuthForLedger, beforeSend })
     ).rejects.toThrow('mock send');
     expect(prepareAuthForLedger).toHaveBeenCalledWith([], 126);
     expect(send).toHaveBeenCalledTimes(1);
     const signed = send.mock.calls[0][0] as Transaction;
     expect(signed.ledgerBounds).toEqual({ minLedger: 126, maxLedger: 127 });
+    expect(beforeSend).toHaveBeenCalledTimes(1);
+    expect(beforeSend).toHaveBeenCalledWith(Buffer.from(signed.hash()).toString('hex'), 126);
+    expect(beforeSend.mock.invocationCallOrder[0]).toBeLessThan(send.mock.invocationCallOrder[0]);
     expect(signed.signatures).toHaveLength(1);
     expect(signed.operations).toEqual(simulate.mock.calls[1][0].operations);
     expect(signed.operations).not.toEqual(simulate.mock.calls[0][0].operations);
+  });
+
+  it('polls the original hash on duplicate broadcast without sending a second time', async () => {
+    const { helper, op, key, retrySimulation, simulate, send } = fixture();
+    simulate.mockResolvedValueOnce({
+      _parsed: true,
+      id: '2',
+      latestLedger: 125,
+      events: [],
+      minResourceFee: '100',
+      transactionData: new SorobanDataBuilder(),
+      result: { auth: [], retval: nativeToScVal(1n) },
+    });
+    const beforeSend = jest.fn();
+    send.mockImplementationOnce(
+      async (tx) =>
+        ({
+          status: 'DUPLICATE',
+          hash: Buffer.from(tx.hash()).toString('hex'),
+        }) as rpc.Api.SendTransactionResponse
+    );
+    const lookup = jest.spyOn(rpc.Server.prototype, 'getTransaction').mockImplementation(
+      async (hash) =>
+        ({
+          status: 'SUCCESS',
+          ledger: 126,
+          txHash: hash,
+          resultXdr: { toXDR: () => '' },
+        }) as unknown as rpc.Api.GetSuccessfulTransactionResponse
+    );
+    await expect(
+      helper.submitTransaction(op, key, {
+        retrySimulation,
+        beforeSend,
+        prepareAuthForLedger: jest.fn(),
+      })
+    ).resolves.toMatchObject({ ledger: 126 });
+    expect(lookup).toHaveBeenCalledWith(beforeSend.mock.calls[0][0]);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed if the signed liquidation cannot be saved', async () => {
+    const { helper, op, key, retrySimulation, simulate, send } = fixture();
+    simulate.mockResolvedValueOnce({
+      _parsed: true,
+      id: '2',
+      latestLedger: 125,
+      events: [],
+      minResourceFee: '100',
+      transactionData: new SorobanDataBuilder(),
+      result: { auth: [], retval: nativeToScVal(1n) },
+    });
+    const beforeSend = () => {
+      throw new Error('DB unavailable');
+    };
+    await expect(
+      helper.submitTransaction(op, key, {
+        retrySimulation,
+        beforeSend,
+        prepareAuthForLedger: jest.fn(),
+      })
+    ).rejects.toThrow('DB unavailable');
+    expect(send).not.toHaveBeenCalled();
   });
 
   it('rebuilds once before signing and propagates the second simulation failure', async () => {
