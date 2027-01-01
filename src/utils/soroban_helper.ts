@@ -43,6 +43,8 @@ export interface ErrorTimeout {
 
 export interface SubmitTransactionOptions {
   prepareAuthForLedger?: PrepareAuthForLedger;
+  // Persist a single-ledger attempt before it can reach the network.
+  beforeSend?: (hash: string, ledger: number) => void;
   // Replan once, and only after an unsuccessful simulation (before signing).
   retrySimulation?: (error: ContractErrorType, ledger: number) => Promise<string | undefined>;
 }
@@ -582,13 +584,25 @@ export class SorobanHelper {
       }
       let assembledTx = rpc.assembleTransaction(tx, simResult).build();
       assembledTx.sign(keypair);
-      return await this.sendTransaction(assembledTx);
+      if (options?.beforeSend) {
+        const bounds = assembledTx.ledgerBounds;
+        if (
+          !bounds ||
+          bounds.minLedger !== simResult.latestLedger + 1 ||
+          bounds.maxLedger !== bounds.minLedger + 1
+        ) {
+          throw new Error('Expected single-ledger liquidation bounds');
+        }
+        options.beforeSend(Buffer.from(assembledTx.hash()).toString('hex'), bounds.minLedger);
+      }
+      return await this.sendTransaction(assembledTx, !!options?.beforeSend);
     } else {
       const error = parseError(simResult);
       const replacement = await options?.retrySimulation?.(error.type, simResult.latestLedger);
       if (replacement) {
         return this.submitTransaction(replacement, keypair, {
           prepareAuthForLedger: options?.prepareAuthForLedger,
+          beforeSend: options?.beforeSend,
         });
       }
       logger.error(`Tx failed to simulate: ${ContractErrorType[error.type]}`);
@@ -625,19 +639,28 @@ export class SorobanHelper {
     return await this.sendTransaction(tx);
   }
 
+  async lookupTransaction(hash: string): Promise<rpc.Api.GetTransactionResponse> {
+    return new rpc.Server(this.network.rpc, this.network.opts).getTransaction(hash);
+  }
+
   private async sendTransaction(
-    transaction: Transaction
+    transaction: Transaction,
+    tracked = false
   ): Promise<rpc.Api.GetSuccessfulTransactionResponse & { txHash: string }> {
     logger.info(`Submitting transaction: ${Buffer.from(transaction.hash()).toString('hex')}`);
     const stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
     let txResponse = await stellarRpc.sendTransaction(transaction);
-    if (txResponse.status === 'TRY_AGAIN_LATER') {
+    if (!tracked && txResponse.status === 'TRY_AGAIN_LATER') {
       await new Promise((resolve) => setTimeout(resolve, 4000));
       txResponse = await stellarRpc.sendTransaction(transaction);
     }
     let submitStartTime = Date.now();
 
-    if (txResponse.status !== 'PENDING') {
+    const hash = Buffer.from(transaction.hash()).toString('hex');
+    if (tracked && txResponse.hash !== hash)
+      throw new Error('RPC returned a different transaction hash');
+    if (txResponse.status !== 'PENDING' && !(tracked && txResponse.status === 'DUPLICATE')) {
+      if (tracked) logger.warn(`Liquidation submission status ${txResponse.status}: ${hash}`);
       const error = parseError(txResponse);
       logger.error(
         `Transaction failed to send: Tx Hash: ${txResponse.hash} Error Result XDR: ${txResponse.errorResult?.toXDR('base64')} Parsed Error: ${ContractErrorType[error.type]}`
@@ -646,10 +669,13 @@ export class SorobanHelper {
     }
     let get_tx_response = await stellarRpc.getTransaction(txResponse.hash);
     while (get_tx_response.status === 'NOT_FOUND' && Date.now() - submitStartTime < 12000) {
+      if (tracked && get_tx_response.latestLedger >= transaction.ledgerBounds!.minLedger) break;
       await new Promise((resolve) => setTimeout(resolve, 500));
       get_tx_response = await stellarRpc.getTransaction(txResponse.hash);
     }
 
+    if (tracked && get_tx_response.txHash !== hash)
+      throw new Error('RPC returned a different receipt');
     if (get_tx_response.status === 'NOT_FOUND') {
       logger.error(`Transaction not found: ${txResponse.hash}`);
       throw new Error('Transaction not found');

@@ -1,3 +1,4 @@
+import { LiquidationMonitor } from './liquidation_monitor.js';
 import { BidderHandler } from './bidder_handler.js';
 import { BidderSubmitter } from './bidder_submitter.js';
 import { EventType } from './events.js';
@@ -15,6 +16,8 @@ export interface OngoingAuction {
 async function main() {
   const db = AuctioneerDatabase.connect();
   const submissionQueue = new BidderSubmitter(db);
+  const monitor = new LiquidationMonitor();
+  submissionQueue.recoverPendingLiquidations();
   submissionQueue.recoverPendingClaims();
 
   process.on('message', async (message: any) => {
@@ -25,7 +28,7 @@ async function main() {
         const timer = Date.now();
         logger.info(`Processing: ${message?.data}`);
         const sorobanHelper = new SorobanHelper();
-        const eventHandler = new BidderHandler(db, submissionQueue, sorobanHelper);
+        const eventHandler = new BidderHandler(db, submissionQueue, sorobanHelper, monitor);
         let latestLedger =
           appEvent.type === EventType.LEDGER
             ? appEvent.ledger

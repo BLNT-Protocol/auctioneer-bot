@@ -31,7 +31,6 @@ import { APP_CONFIG } from '../src/utils/config';
 
 // Mock dependencies
 
-jest.mock('../src/utils/db');
 jest.mock('../src/utils/soroban_helper');
 jest.mock('../src/auction');
 jest.mock('../src/utils/notifier');
@@ -103,8 +102,14 @@ describe('BidderSubmitter', () => {
     mockedSorobanHelper.loadLatestLedger.mockResolvedValue(999);
     APP_CONFIG.auctionFillerAddress = undefined;
     mockDb = inMemoryAuctioneerDb();
+    jest.spyOn(mockDb, 'deleteAuctionEntry');
+    jest.spyOn(mockDb, 'setFilledAuctionEntry');
+    jest.spyOn(mockDb, 'setPendingClaimEntry');
+    jest.spyOn(mockDb, 'deletePendingClaimEntry');
     bidderSubmitter = new BidderSubmitter(mockDb);
   });
+
+  afterEach(() => mockDb.close());
 
   function liquidation(start: number): AuctionBid {
     const user = Keypair.random().publicKey();
@@ -178,6 +183,203 @@ describe('BidderSubmitter', () => {
     expect(bidderSubmitter.isDeferred(almostStale.auctionEntry, 1000)).toBe(false);
     mockedCalcAuctionFill.mockRejectedValueOnce(new Error('RPC unavailable'));
     expect(await bidderSubmitter.submit(almostStale)).toBe(false);
+  });
+
+  describe('single-ledger liquidation recovery', () => {
+    const hash = 'liquidation-hash';
+
+    function quotedLiquidation() {
+      const bid = liquidation(800);
+      const entry = bid.auctionEntry;
+      const auction = new Auction(entry.user_id, AuctionType.Liquidation, {
+        block: 800,
+        bid: new Map([['USD', 200n]]),
+        lot: new Map([['USD', 400n]]),
+      });
+      mockedSorobanHelper.loadAuction.mockResolvedValue(auction);
+      mockedCalcAuctionFill.mockResolvedValue({
+        block: 1000,
+        percent: 100,
+        bidValue: 20,
+        lotValue: 21,
+        requests: [
+          {
+            request_type: RequestType.FillUserLiquidationAuction,
+            address: auction.user,
+            amount: 100n,
+          },
+        ],
+      });
+      return bid;
+    }
+
+    it('records an immediately confirmed attempt and removes the pending hash', async () => {
+      const bid = quotedLiquidation();
+      bidderSubmitter.addSubmission = jest.fn();
+      mockedSorobanHelper.submitTransaction.mockImplementationOnce(async (_, __, options) => {
+        options!.beforeSend!(hash, 1000);
+        return { txHash: hash, ledger: 1000, createdAt: 123 } as any;
+      });
+      await bidderSubmitter.submit(bid);
+      expect(mockDb.pendingLiquidationEntries()).toEqual([]);
+      expect(mockDb.setFilledAuctionEntry).toHaveBeenCalledTimes(1);
+      expect(bidderSubmitter.addSubmission).toHaveBeenCalledTimes(1);
+    });
+
+    it('rechecks a failed simulation and retires a closed auction without backoff', async () => {
+      const bid = quotedLiquidation();
+      mockedSorobanHelper.submitTransaction.mockImplementationOnce(async () => {
+        mockedSorobanHelper.loadAuction.mockResolvedValue(undefined);
+        throw new ContractError(ContractErrorType.PoolBadRequest);
+      });
+      expect(await bidderSubmitter.submit(bid)).toBe(true);
+      expect(logger.info).toHaveBeenCalledWith(
+        expect.stringContaining('simulation failed, auction closed'),
+        expect.anything()
+      );
+      expect(bidderSubmitter.isDeferred(bid.auctionEntry, 999)).toBe(false);
+      expect(mockDb.pendingLiquidationEntries()).toEqual([]);
+    });
+
+    async function interrupted() {
+      const bid = quotedLiquidation();
+      const entry = bid.auctionEntry;
+      mockedSorobanHelper.submitTransaction.mockImplementationOnce(async (_, __, options) => {
+        options!.beforeSend!(hash, 1000);
+        throw new Error('lost response');
+      });
+      expect(await bidderSubmitter.submit(bid)).toBe(true);
+      expect(mockDb.getPendingLiquidation(entry)).toMatchObject({
+        hash,
+        ledger: 1000,
+        data: { block: 800, bid: new Map([['USD', 200n]]), lot: new Map([['USD', 400n]]) },
+      });
+      return bid;
+    }
+
+    it('recovers a missing response after restart and auction removal exactly once', async () => {
+      const bid = await interrupted();
+      const restarted = new BidderSubmitter(mockDb);
+      restarted.processing = true;
+      restarted.recoverPendingLiquidations();
+      restarted.recoverPendingLiquidations();
+      expect(restarted.submissions).toHaveLength(1);
+      const job = restarted.submissions[0].submission;
+      mockedSorobanHelper.lookupTransaction.mockResolvedValue({
+        status: 'SUCCESS',
+        txHash: hash,
+        ledger: 1000,
+        createdAt: 120,
+        latestLedgerCloseTime: 150,
+      } as any);
+      await restarted.submit(job);
+      await restarted.submit(job);
+      expect(mockedSorobanHelper.submitTransaction).toHaveBeenCalledTimes(1);
+      expect(mockedSorobanHelper.loadAuction).toHaveBeenCalledTimes(1);
+      expect(mockDb.setFilledAuctionEntry).toHaveBeenCalledTimes(1);
+      expect(mockDb.setFilledAuctionEntry).toHaveBeenCalledWith(
+        expect.objectContaining({
+          timestamp: 120,
+          tx_hash: hash,
+          fill_block: 1000,
+          bid: new Map([['USD', 200n]]),
+        })
+      );
+      expect(restarted.submissions.map((s) => s.submission.type)).toEqual(['bid', 'unwind']);
+      expect(mockDb.getPendingLiquidation(bid.auctionEntry)).toBeUndefined();
+    });
+
+    it('retains the hash for lagging, unavailable or pruned RPC history and warns once', async () => {
+      const bid = await interrupted();
+      mockedSorobanHelper.lookupTransaction
+        .mockResolvedValueOnce({
+          status: 'NOT_FOUND',
+          txHash: hash,
+          latestLedger: 999,
+          oldestLedger: 1,
+        } as any)
+        .mockRejectedValueOnce(new Error('RPC down'))
+        .mockResolvedValueOnce({
+          status: 'NOT_FOUND',
+          txHash: hash,
+          latestLedger: 1100,
+          oldestLedger: 1001,
+        } as any)
+        .mockResolvedValueOnce({ status: 'SUCCESS', txHash: 'different', ledger: 1000 } as any);
+      for (let i = 0; i < 4; i++) await bidderSubmitter.submit(bid);
+      expect(mockDb.getPendingLiquidation(bid.auctionEntry)?.hash).toBe(hash);
+      expect(mockedSorobanHelper.submitTransaction).toHaveBeenCalledTimes(1);
+      expect(mockedSendSlackNotif).toHaveBeenCalledTimes(1);
+      expect(mockDb.setFilledAuctionEntry).not.toHaveBeenCalled();
+    });
+
+    it('backs off an unchanged failed execution but allows the replacement immediately', async () => {
+      const bid = await interrupted();
+      mockedSorobanHelper.lookupTransaction.mockResolvedValue({
+        status: 'FAILED',
+        txHash: hash,
+        ledger: 1000,
+      } as any);
+      await bidderSubmitter.submit(bid);
+      expect(bidderSubmitter.isDeferred(bid.auctionEntry, 1004)).toBe(true);
+      expect(bidderSubmitter.isDeferred({ ...bid.auctionEntry, start_block: 1002 }, 1004)).toBe(
+        false
+      );
+      expect(bidderSubmitter.isDeferred(bid.auctionEntry, 1005)).toBe(false);
+    });
+
+    it.each([
+      ['FAILED', 'execution failed'],
+      ['NOT_FOUND', 'expired without inclusion'],
+    ])(
+      'releases a confirmed %s outcome for a fresh quote without resubmitting',
+      async (status, outcome) => {
+        const bid = await interrupted();
+        mockedSorobanHelper.lookupTransaction.mockResolvedValue({
+          status,
+          txHash: hash,
+          ledger: 1000,
+          latestLedger: 1000,
+          oldestLedger: 500,
+        } as any);
+        mockedSorobanHelper.loadAuction.mockResolvedValue(
+          new Auction(bid.auctionEntry.user_id, AuctionType.Liquidation, {
+            block: 800,
+            bid: new Map([['USD', 150n]]),
+            lot: new Map([['USD', 300n]]),
+          })
+        );
+        await bidderSubmitter.submit(bid);
+        expect(logger.warn).toHaveBeenCalledWith(
+          expect.stringContaining(outcome + ', auction partial fill')
+        );
+        expect(mockDb.getPendingLiquidation(bid.auctionEntry)).toBeUndefined();
+        expect(bidderSubmitter.isDeferred(bid.auctionEntry, 1001)).toBe(false);
+        expect(mockDb.setFilledAuctionEntry).not.toHaveBeenCalled();
+        expect(mockedSorobanHelper.submitTransaction).toHaveBeenCalledTimes(1);
+      }
+    );
+
+    it('does not overwrite an unresolved hash or lose it on a failed settlement write', async () => {
+      const bid = await interrupted();
+      const row = mockDb.getPendingLiquidation(bid.auctionEntry)!;
+      expect(() => mockDb.savePendingLiquidation({ ...row, hash: 'replacement' })).toThrow();
+      jest.mocked(mockDb.setFilledAuctionEntry).mockImplementationOnce(() => {
+        throw new Error('write failed');
+      });
+      mockedSorobanHelper.lookupTransaction.mockResolvedValue({
+        status: 'SUCCESS',
+        txHash: hash,
+        ledger: 1000,
+        createdAt: 120,
+      } as any);
+      await bidderSubmitter.submit(bid);
+      expect(mockDb.getPendingLiquidation(bid.auctionEntry)).toEqual(row);
+      expect(
+        mockDb.getPendingLiquidation({ ...bid.auctionEntry, start_block: 801 })
+      ).toBeUndefined();
+      expect(bidderSubmitter.submissions).toHaveLength(0);
+    });
   });
 
   it('should submit a bid successfully', async () => {

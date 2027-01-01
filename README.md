@@ -73,6 +73,14 @@ The bot simulates the ordinary fill first. If a full liquidation returns `Intern
 
 The bot delays repeated contract errors for five ledgers, resuming earlier at the zero bid (age 400) or stale threshold (age 500). At age 500 it checks that the tracked liquidation still matches on chain and requests deletion. The deletion event schedules a fresh borrower health check.
 
+#### Liquidation monitoring and recovery
+
+The bidder samples open liquidations every five ledgers once the quoted fill is due. A high-priority alert fires after 20 ledgers without a change in the stored bid or lot. Partial fills restart this timer. Repricing and time-based scaling do not. Independent alerts fire when an auction is still open at ages 350, 400 and 500, even without a quote. Alerts include the pool, borrower and ledger boundaries. Monitoring continues while a job is queued or deferred. Alert history is local to the bidder process and resets on restart.
+
+The bidder saves the transaction hash, target ledger and quote in SQLite before broadcasting a single-ledger liquidation fill. After an uncertain response it checks the hash on subsequent ledgers and on startup, even if the auction has closed. A confirmed success records the fill and queues the normal unwind. A failed transaction or a missing hash within the RPC server's history after the target ledger closes releases the attempt for fresh pricing. Logs distinguish submission and execution outcomes from the observed auction state. A closed auction alone does not establish who filled it.
+
+Normal startup runs `db/setup_db.sh` and adds the `pending_liquidations` table to existing databases. Keep the same database across restarts. If an alert reports that a transaction cannot be reconciled, check the transaction hash and target ledger against a provider with coverage and verify the configured network, pool and filler. The bot retains unresolved attempts and suppresses replacement bids for those auction instances. Recovery uses the original quote for value estimates. Unwind jobs still use the existing in-memory queue.
+
 ### Configuration
 
 For an example config file configured to monitor the BLNT V3 mainnet Fixed and

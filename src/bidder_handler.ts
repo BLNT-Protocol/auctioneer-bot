@@ -1,3 +1,4 @@
+import { LiquidationMonitor } from './liquidation_monitor.js';
 import { STALE_LIQUIDATION_AGE } from './liquidation_settlement.js';
 import { calculateAuctionFill } from './auction.js';
 import { AuctionBid, BidderSubmissionType, BidderSubmitter } from './bidder_submitter.js';
@@ -18,7 +19,8 @@ export class BidderHandler {
   constructor(
     db: AuctioneerDatabase,
     submissionQueue: BidderSubmitter,
-    sorobanHelper: SorobanHelper
+    sorobanHelper: SorobanHelper,
+    private readonly monitor = new LiquidationMonitor()
   ) {
     this.db = db;
     this.submissionQueue = submissionQueue;
@@ -33,7 +35,10 @@ export class BidderHandler {
       case EventType.LEDGER:
         try {
           const nextLedger = appEvent.ledger + 1;
+          this.submissionQueue.recoverPendingLiquidations();
           const auctions = this.db.getAllAuctionEntries();
+          // Check queued and deferred jobs too. Monitoring never delays a bid.
+          this.monitor.observe(auctions, appEvent.ledger, this.sorobanHelper);
 
           for (let auctionEntry of auctions) {
             try {

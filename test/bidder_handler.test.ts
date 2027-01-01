@@ -7,7 +7,7 @@ import { AppEvent, EventType, LedgerEvent } from '../src/events';
 import { APP_CONFIG, AppConfig, PoolConfig } from '../src/utils/config';
 import { AuctioneerDatabase, AuctionEntry, AuctionType } from '../src/utils/db';
 import { logger } from '../src/utils/logger';
-import { sendNotification } from '../src/utils/notifier';
+import { NotificationLevel, sendNotification } from '../src/utils/notifier';
 import { SorobanHelper } from '../src/utils/soroban_helper';
 import { inMemoryAuctioneerDb } from './helpers/mocks';
 
@@ -72,6 +72,92 @@ describe('BidderHandler', () => {
     db = inMemoryAuctioneerDb();
     mockedBidderSubmitter = new BidderSubmitter(db) as jest.Mocked<BidderSubmitter>;
     bidderHandler = new BidderHandler(db, mockedBidderSubmitter, mockedSorobanHelper);
+  });
+
+  describe('liquidation progress alerts', () => {
+    const entry: AuctionEntry = {
+      pool_id: 'pool1',
+      user_id: 'borrower',
+      filler: APP_CONFIG.fillerKeypair.publicKey(),
+      auction_type: AuctionType.Liquidation,
+      start_block: 800,
+      fill_block: 1000,
+      updated: 990,
+    };
+    function live(block: number, remaining = 200n) {
+      return new Auction(entry.user_id, AuctionType.Liquidation, {
+        bid: new Map([['USD', remaining]]),
+        lot: new Map([['EUR', remaining]]),
+        block,
+      });
+    }
+    async function tick(ledger: number) {
+      await bidderHandler.processEvent({ type: EventType.LEDGER, ledger } as LedgerEvent);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    beforeEach(() => {
+      db.setAuctionEntry(entry);
+      mockedSorobanHelper.loadAuction.mockResolvedValue(live(800));
+      mockedBidderSubmitter.containsAuction.mockReturnValue(true);
+    });
+
+    it('continues through queued and deferred bids and resets after a partial fill', async () => {
+      await tick(1000);
+      db.setAuctionEntry({ ...entry, fill_block: 1020, updated: 1019 });
+      mockedBidderSubmitter.containsAuction.mockReturnValue(false);
+      mockedBidderSubmitter.isDeferred.mockReturnValue(true);
+      await tick(1015);
+      expect(mockedSendSlackNotif).not.toHaveBeenCalled();
+      await tick(1020);
+      await tick(1025);
+      expect(mockedSendSlackNotif).toHaveBeenCalledWith(
+        expect.stringContaining('Liquidation stalled'),
+        NotificationLevel.HIGH
+      );
+      expect(mockedSendSlackNotif.mock.calls[0][0]).toContain('First due quote: 1000');
+      mockedSorobanHelper.loadAuction.mockResolvedValue(live(800, 100n));
+      await tick(1030);
+      await tick(1045);
+      expect(mockedSendSlackNotif).toHaveBeenCalledTimes(1);
+      await tick(1050);
+      expect(mockedSendSlackNotif).toHaveBeenCalledTimes(2);
+      expect(mockedBidderSubmitter.addSubmission).not.toHaveBeenCalled();
+    });
+
+    it('warns once at each age boundary even if pricing never produced a quote', async () => {
+      db.setAuctionEntry({ ...entry, fill_block: 0 });
+      await tick(1149);
+      expect(mockedSorobanHelper.loadAuction).not.toHaveBeenCalled();
+      for (const l of [1150, 1151, 1199, 1200, 1200, 1198, 1299, 1300, 1308]) await tick(l);
+      expect(mockedSendSlackNotif).toHaveBeenCalledTimes(3);
+      for (const age of [350, 400, 500])
+        expect(mockedSendSlackNotif).toHaveBeenCalledWith(
+          expect.stringContaining('age: ' + age),
+          NotificationLevel.HIGH
+        );
+    });
+
+    it('ignores closed, replaced and non-liquidation auctions and late reads', async () => {
+      let release!: (auction: Auction) => void;
+      mockedSorobanHelper.loadAuction.mockReturnValueOnce(
+        new Promise((resolve) => {
+          release = resolve;
+        })
+      );
+      await tick(1150);
+      db.setAuctionEntry({ ...entry, start_block: 801 });
+      mockedSorobanHelper.loadAuction
+        .mockResolvedValueOnce(live(802))
+        .mockResolvedValueOnce(undefined);
+      await tick(1151);
+      release(live(800));
+      await tick(1156);
+      db.deleteAuctionEntry(entry.pool_id, entry.user_id, entry.auction_type);
+      db.setAuctionEntry({ ...entry, auction_type: AuctionType.BadDebt });
+      await tick(1200);
+      expect(mockedSorobanHelper.loadAuction).toHaveBeenCalledTimes(3);
+      expect(mockedSendSlackNotif).not.toHaveBeenCalled();
+    });
   });
 
   it('queues stale liquidation cleanup without pricing and respects deferral', async () => {
