@@ -1,5 +1,8 @@
 import {
   Auction,
+  ContractError,
+  ContractErrorType,
+  PoolContractV2,
   FixedMath,
   PoolUser,
   Positions,
@@ -36,18 +39,6 @@ jest.mock('../src/utils/notifier');
 jest.mock('../src/filler');
 jest.mock('../src/bid_token');
 jest.mock('../src/utils/soroban_helper');
-jest.mock('@stellar/stellar-sdk', () => {
-  const actual = jest.requireActual('@stellar/stellar-sdk');
-  return {
-    ...actual,
-    rpc: {
-      ...actual.rpc,
-      Server: jest.fn().mockImplementation(() => ({
-        getLatestLedger: jest.fn().mockResolvedValue({ sequence: 999 }),
-      })),
-    },
-  };
-});
 
 const fillerPubkey = 'GDMDYVZ7CQC2HLP3VONMAXQPGIQDNDQHQWLJZ7YTDGXUM32DVKOQHYGT';
 jest.mock('../src/utils/config.js', () => {
@@ -110,9 +101,84 @@ describe('BidderSubmitter', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockedSorobanHelper.loadLatestLedger.mockResolvedValue(999);
     APP_CONFIG.auctionFillerAddress = undefined;
     mockDb = inMemoryAuctioneerDb();
     bidderSubmitter = new BidderSubmitter(mockDb);
+  });
+
+  function liquidation(start: number): AuctionBid {
+    const user = Keypair.random().publicKey();
+    mockedSorobanHelper.loadAuction.mockResolvedValue(
+      new Auction(user, AuctionType.Liquidation, {
+        block: start,
+        bid: new Map(),
+        lot: new Map(),
+      })
+    );
+    return {
+      type: BidderSubmissionType.BID,
+      auctionEntry: {
+        pool_id: mockPool.id,
+        user_id: user,
+        auction_type: AuctionType.Liquidation,
+        filler: fillerPubkey,
+        start_block: start,
+        fill_block: 999,
+        updated: start,
+      },
+    };
+  }
+
+  it('deletes only a matching stale liquidation at age 500', async () => {
+    const bid = liquidation(499);
+    const entry = bid.auctionEntry;
+    expect(await bidderSubmitter.submit(bid)).toBe(true);
+    expect(mockedSorobanHelper.submitTransaction).toHaveBeenCalledWith(
+      new PoolContractV2(mockPool.id).delAuction(AuctionType.Liquidation, entry.user_id),
+      APP_CONFIG.fillerKeypair
+    );
+    expect(mockedCalcAuctionFill).not.toHaveBeenCalled();
+    expect(mockDb.deleteAuctionEntry).toHaveBeenCalledWith(mockPool.id, entry.user_id, 0, 499);
+    expect(mockDb.setFilledAuctionEntry).not.toHaveBeenCalled();
+  });
+
+  it('drops replaced auctions and waits through the last positive bid ledger', async () => {
+    const bid = liquidation(990);
+    bid.auctionEntry.start_block = 400;
+    expect(await bidderSubmitter.submit(bid)).toBe(true);
+    expect(mockDb.deleteAuctionEntry).toHaveBeenCalledWith(
+      mockPool.id,
+      bid.auctionEntry.user_id,
+      0,
+      400
+    );
+    expect(await bidderSubmitter.submit(liquidation(600))).toBe(true);
+    expect(mockedCalcAuctionFill).not.toHaveBeenCalled();
+    expect(mockedSorobanHelper.submitTransaction).not.toHaveBeenCalled();
+  });
+
+  it('defers deterministic failures per instance without delaying cleanup or transport retries', async () => {
+    const bid = liquidation(700);
+    const fail = () => new ContractError(ContractErrorType.InternalReserveNotFound);
+    mockedCalcAuctionFill.mockRejectedValueOnce(fail());
+    expect(await bidderSubmitter.submit(bid)).toBe(true);
+    // A second job may already have been queued while the first was pricing.
+    expect(await bidderSubmitter.submit(bid)).toBe(true);
+    expect(mockedCalcAuctionFill).toHaveBeenCalledTimes(1);
+    expect(bidderSubmitter.isDeferred(bid.auctionEntry, 1003)).toBe(true);
+    expect(bidderSubmitter.isDeferred({ ...bid.auctionEntry, start_block: 999 }, 1003)).toBe(false);
+    expect(bidderSubmitter.isDeferred(bid.auctionEntry, 1004)).toBe(false);
+    const almostZero = liquidation(601);
+    mockedCalcAuctionFill.mockRejectedValueOnce(fail());
+    expect(await bidderSubmitter.submit(almostZero)).toBe(true);
+    expect(bidderSubmitter.isDeferred(almostZero.auctionEntry, 1001)).toBe(false);
+    const almostStale = liquidation(500);
+    mockedCalcAuctionFill.mockRejectedValueOnce(fail());
+    expect(await bidderSubmitter.submit(almostStale)).toBe(true);
+    expect(bidderSubmitter.isDeferred(almostStale.auctionEntry, 1000)).toBe(false);
+    mockedCalcAuctionFill.mockRejectedValueOnce(new Error('RPC unavailable'));
+    expect(await bidderSubmitter.submit(almostStale)).toBe(false);
   });
 
   it('should submit a bid successfully', async () => {

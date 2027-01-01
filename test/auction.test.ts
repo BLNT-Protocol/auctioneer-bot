@@ -3,8 +3,10 @@ import {
   AuctionType,
   FixedMath,
   PoolUser,
+  Positions,
   PositionsEstimate,
   Request,
+  RequestType,
 } from '@blnt-protocol/blnt-sdk';
 import { Keypair, xdr } from '@stellar/stellar-sdk';
 import { calculateAuctionFill, calculateAuctionValue } from '../src/auction.js';
@@ -503,6 +505,49 @@ describe('auctions', () => {
     });
 
     // *** Liquidation Auctions ***
+
+    it('covers the simulation bid on the declining curve, caps the debit and skips a zero bid', async () => {
+      const auction = new Auction(Keypair.random().publicKey(), AuctionType.Liquidation, {
+        lot: new Map([[EURC, 100_0000000n]]),
+        bid: new Map([[USDC, 100_0000000n]]),
+        block: MOCK_LEDGER,
+      });
+      mockedGetFillerProfitPct.mockReturnValue(0);
+      const quote = (age: number, balance: bigint) => {
+        mockedGetFilledAvailableBalances.mockResolvedValue(new Map([[USDC, balance]]));
+        return calculateAuctionFill(
+          poolConfig,
+          auction,
+          MOCK_LEDGER + age,
+          mockedSorobanHelper,
+          db
+        );
+      };
+      const fill = await quote(300, 200_0000000n);
+      const simulatedDebt = mockPool.reserves.get(USDC)!.toAssetFromDToken(50_5000000n);
+      expect(fill.requests[1]).toEqual({
+        request_type: RequestType.Repay,
+        address: USDC,
+        amount: simulatedDebt + 100n,
+      });
+      expect((await quote(300, 1_0000000n)).requests[1].amount).toBe(1_0000000n);
+      const reserve = mockPool.reserves.get(USDC)!;
+      const debt = new Map([[reserve.config.index, 1_0000000n]]);
+      mockedSorobanHelper.loadUserPositionEstimate.mockResolvedValue({
+        estimate: positionEstimate,
+        user: new PoolUser('filler', new Positions(debt, new Map(), new Map()), new Map()),
+      });
+      expect((await quote(300, 200_0000000n)).requests[1].amount).toBe(
+        reserve.toAssetFromDToken(50_0000000n) + 100n
+      );
+      expect((await quote(400, 200_0000000n)).requests).toEqual([
+        {
+          request_type: RequestType.FillUserLiquidationAuction,
+          address: auction.user,
+          amount: 100n,
+        },
+      ]);
+    });
 
     it('calcs fill for liquidation auction', async () => {
       let user = Keypair.random().publicKey();

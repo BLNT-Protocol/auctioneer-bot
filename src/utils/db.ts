@@ -405,20 +405,45 @@ export class AuctioneerDatabase {
     }
   }
 
+  // Pricing crosses asynchronous RPC reads. Only update the original auction
+  // if it still exists, never resurrect it or overwrite its successor.
+  updateAuctionQuote(entry: AuctionEntry): RunResult {
+    return this.db
+      .prepare(
+        `UPDATE auctions SET fill_block = ?, updated = ?
+         WHERE pool_id = ? AND user_id = ? AND auction_type = ? AND start_block = ?`
+      )
+      .run(
+        entry.fill_block,
+        entry.updated,
+        entry.pool_id,
+        entry.user_id,
+        entry.auction_type,
+        entry.start_block
+      );
+  }
+
   /**
    * Delete an auction from the database.
    *
-   * This does nothing if the auction does not exist.
+   * Supply a start block for asynchronous work that targets a particular instance.
    *
    * @param user_id - The auction's source address
    * @param auction_type - The auction's type
    * @returns The result of the sql operation
    */
-  deleteAuctionEntry(pool_id: string, user_id: string, auction_type: AuctionType): RunResult {
+  deleteAuctionEntry(
+    pool_id: string,
+    user_id: string,
+    auction_type: AuctionType,
+    start_block?: number
+  ): RunResult {
     try {
       return this.db
-        .prepare('DELETE FROM auctions WHERE pool_id = ? AND user_id = ? AND auction_type = ?')
-        .run(pool_id, user_id, auction_type);
+        .prepare(
+          'DELETE FROM auctions WHERE pool_id = ? AND user_id = ? AND auction_type = ? AND (? IS NULL OR start_block = ?)'
+        )
+        .run(pool_id, user_id, auction_type, start_block ?? null, start_block ?? null);
     } catch (error: any) {
       logger.error(`Error deleting auction entry: ${error}`);
       throw error;

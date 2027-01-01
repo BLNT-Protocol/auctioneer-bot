@@ -269,7 +269,14 @@ describe('AuctioneerDatabase', () => {
       updated: Date.now(),
     };
     db.setAuctionEntry(entry2);
-    db.deleteAuctionEntry(entry1.pool_id, entry1.user_id, entry1.auction_type);
+    // A delayed quote or cleanup for an older instance must leave the replacement intact.
+    expect(db.updateAuctionQuote({ ...entry1, start_block: 99, fill_block: 300 }).changes).toBe(0);
+    expect(
+      db.deleteAuctionEntry(entry1.pool_id, entry1.user_id, entry1.auction_type, 99).changes
+    ).toBe(0);
+    expect(
+      db.deleteAuctionEntry(entry1.pool_id, entry1.user_id, entry1.auction_type, 100).changes
+    ).toBe(1);
     const result = db.getAllAuctionEntries();
     expect(result).not.toContainEqual(entry1);
   });

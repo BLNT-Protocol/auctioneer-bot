@@ -74,6 +74,29 @@ describe('BidderHandler', () => {
     bidderHandler = new BidderHandler(db, mockedBidderSubmitter, mockedSorobanHelper);
   });
 
+  it('queues stale liquidation cleanup without pricing and respects deferral', async () => {
+    const entry: AuctionEntry = {
+      pool_id: 'pool1',
+      user_id: 'user',
+      auction_type: AuctionType.Liquidation,
+      filler: APP_CONFIG.fillerKeypair.publicKey(),
+      start_block: 500,
+      fill_block: 0,
+      updated: 500,
+    };
+    db.setAuctionEntry(entry);
+    const event = { type: EventType.LEDGER, ledger: 1000 } as LedgerEvent;
+    mockedBidderSubmitter.isDeferred.mockReturnValueOnce(true);
+    await bidderHandler.processEvent(event);
+    expect(mockedBidderSubmitter.addSubmission).not.toHaveBeenCalled();
+    await bidderHandler.processEvent(event);
+    expect(mockedBidderSubmitter.addSubmission).toHaveBeenCalledWith(
+      expect.objectContaining({ auctionEntry: entry }),
+      0
+    );
+    expect(mockedCalcAuctionFill).not.toHaveBeenCalled();
+  });
+
   it('should update new auction entries on ledger event', async () => {
     let ledger = 1000;
     let auction_1: AuctionEntry = {

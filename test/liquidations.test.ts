@@ -119,6 +119,34 @@ describe('calculateLiquidation', () => {
   beforeEach(() => {
     userEstimate = new PositionsEstimate(0, 0, 0, 0, 0, 0, 0, 0, 0);
   });
+  it('reprices a complete supported lot and keeps the subset when expansion is unavailable', () => {
+    const positions = new Positions(
+      new Map([
+        [USDC_ID, 2000_0000000n],
+        [EURC_ID, 1000_0000000n],
+      ]),
+      new Map([
+        [XLM_ID, 38000_0000000n],
+        [EURC_ID, 500_0000000n],
+      ]),
+      new Map()
+    );
+    const estimate = PositionsEstimate.build(mockPool, mockPoolOracle, positions);
+    const quote = (allowed: string[]) =>
+      calculateLiquidation(mockPool, positions, estimate, mockPoolOracle, allowed);
+    const subset = quote([XLM]);
+    const expanded = quote([XLM, EURC]);
+    expect(subset.lot).toEqual([XLM]);
+    expect(expanded.lot).toEqual([XLM, EURC]);
+    expect(expanded.auctionPercent).not.toEqual(subset.auctionPercent);
+    expect(quote(['*'])).toEqual(expanded);
+    const limited = Object.create(mockPool);
+    limited.metadata = { ...mockPool.metadata, maxPositions: 2 };
+    expect(calculateLiquidation(limited, positions, estimate, mockPoolOracle, ['*'])).toEqual(
+      subset
+    );
+  });
+
   it('should find auction subset with partial auction', () => {
     let userPositions = new Positions(
       new Map([

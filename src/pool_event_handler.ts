@@ -237,8 +237,21 @@ export class PoolEventHandler {
       case PoolEventType.DeleteAuction: {
         const user = poolEvent.event.user;
         const auctionType = poolEvent.event.auctionType;
-        let runResult = this.db.deleteAuctionEntry(pool.id, user, auctionType);
-        if (runResult.changes !== 0) {
+        // A new auction starts one ledger after creation. A delayed deletion
+        // event cannot refer to an auction that starts after its ledger.
+        const tracked = this.db.getAuctionEntry(pool.id, user, auctionType);
+        if (tracked && tracked.start_block > poolEvent.event.ledger) break;
+        const deleted =
+          tracked && this.db.deleteAuctionEntry(pool.id, user, auctionType, tracked.start_block);
+        if (auctionType === AuctionType.Liquidation) {
+          sendEvent(this.worker, {
+            type: EventType.CHECK_USER,
+            timestamp: Date.now(),
+            poolId: pool.id,
+            userId: user,
+          });
+        }
+        if (deleted?.changes) {
           const logMessage =
             `Auction Deleted Before Fill\n` +
             `Type: ${auctionTypeName(auctionType)}\n` +
@@ -250,6 +263,7 @@ export class PoolEventHandler {
           );
           logger.info(logMessage);
         }
+        break;
       }
       default: {
         logger.error(`Unhandled event type: ${poolEvent.event.eventType}`);

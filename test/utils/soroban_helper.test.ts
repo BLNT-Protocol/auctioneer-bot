@@ -1,5 +1,20 @@
-import { Address, nativeToScVal, rpc, scValToNative, xdr } from '@stellar/stellar-sdk';
+import { ContractErrorType } from '@blnt-protocol/blnt-sdk';
+import {
+  Account,
+  Address,
+  Contract,
+  Keypair,
+  Networks,
+  SorobanDataBuilder,
+  Transaction,
+  nativeToScVal,
+  rpc,
+  scValToNative,
+  xdr,
+} from '@stellar/stellar-sdk';
 import { SorobanHelper } from '../../src/utils/soroban_helper';
+
+jest.mock('../../src/utils/config.js', () => ({ APP_CONFIG: {} }));
 
 const COMET = 'CDQMIKIHKA5UY3FQJ2UDTLNX3GOPD3GPNZWSPTOBVOHEUMQJQXOPC7Y3';
 const TOKEN_IN = 'CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75';
@@ -84,5 +99,75 @@ describe('SorobanHelper loadAllowance', () => {
   it('throws if the expiration is missing', async () => {
     mockAllowance({ amount: 1n });
     await expect(load()).rejects.toThrow('Invalid allowance data');
+  });
+});
+
+describe('SorobanHelper simulation retry', () => {
+  afterEach(() => jest.restoreAllMocks());
+
+  function fixture() {
+    const helper = Object.create(SorobanHelper.prototype) as SorobanHelper;
+    helper.network = { rpc: 'https://invalid.example', passphrase: Networks.TESTNET };
+    const key = Keypair.random();
+    const op = new Contract(COMET).call('submit').toXDR('base64');
+    const replacement = new Contract(COMET).call('submit', nativeToScVal(1n)).toXDR('base64');
+    const retrySimulation = jest.fn().mockResolvedValue(replacement);
+    jest.spyOn(rpc.Server.prototype, 'getFeeStats').mockResolvedValue({
+      sorobanInclusionFee: { p70: '5000' },
+    } as rpc.Api.GetFeeStatsResponse);
+    jest
+      .spyOn(rpc.Server.prototype, 'getAccount')
+      .mockImplementation(async () => new Account(key.publicKey(), '1'));
+    const failure = (code: number) =>
+      ({
+        _parsed: true,
+        id: '1',
+        latestLedger: 123,
+        error: `Error(Contract, #${code})`,
+        events: [],
+      }) as rpc.Api.SimulateTransactionErrorResponse;
+    const simulate = jest
+      .spyOn(rpc.Server.prototype, 'simulateTransaction')
+      .mockResolvedValueOnce(failure(1209));
+    const send = jest
+      .spyOn(rpc.Server.prototype, 'sendTransaction')
+      .mockRejectedValue(new Error('mock send'));
+    return { helper, op, key, retrySimulation, failure, simulate, send };
+  }
+
+  it('signs only the revised transaction with the new simulation ledger bounds', async () => {
+    const { helper, op, key, retrySimulation, simulate, send } = fixture();
+    simulate.mockResolvedValueOnce({
+      _parsed: true,
+      id: '2',
+      latestLedger: 125,
+      events: [],
+      minResourceFee: '100',
+      transactionData: new SorobanDataBuilder(),
+      result: { auth: [], retval: nativeToScVal(1n) },
+    });
+    const prepareAuthForLedger = jest.fn();
+    await expect(
+      helper.submitTransaction(op, key, { retrySimulation, prepareAuthForLedger })
+    ).rejects.toThrow('mock send');
+    expect(prepareAuthForLedger).toHaveBeenCalledWith([], 126);
+    expect(send).toHaveBeenCalledTimes(1);
+    const signed = send.mock.calls[0][0] as Transaction;
+    expect(signed.ledgerBounds).toEqual({ minLedger: 126, maxLedger: 127 });
+    expect(signed.signatures).toHaveLength(1);
+    expect(signed.operations).toEqual(simulate.mock.calls[1][0].operations);
+    expect(signed.operations).not.toEqual(simulate.mock.calls[0][0].operations);
+  });
+
+  it('rebuilds once before signing and propagates the second simulation failure', async () => {
+    const { helper, op, key, retrySimulation, failure, simulate, send } = fixture();
+    simulate.mockResolvedValueOnce(failure(1200));
+    await expect(helper.submitTransaction(op, key, { retrySimulation })).rejects.toMatchObject({
+      type: ContractErrorType.PoolBadRequest,
+    });
+    expect(retrySimulation).toHaveBeenCalledWith(ContractErrorType.InternalReserveNotFound, 123);
+    expect(retrySimulation).toHaveBeenCalledTimes(1);
+    expect(simulate).toHaveBeenCalledTimes(2);
+    expect(send).not.toHaveBeenCalled();
   });
 });

@@ -64,7 +64,8 @@ export function calculateLiquidation(
   pool: Pool,
   user: Positions,
   estimate: PositionsEstimate,
-  oracle: PoolOracle
+  oracle: PoolOracle,
+  supportedLot?: string[]
 ): LiquidationCalc {
   let collateral: PricedPosition[] = [];
   let liabilities: PricedPosition[] = [];
@@ -125,6 +126,21 @@ export function calculateLiquidation(
 
   let bid: string[] = [largestLiability.assetId];
   let lot: string[] = [largestCollateral.assetId];
+  // Price the complete supported lot together. Keep the existing selection
+  // when expanding would exceed the pool limit or require unsupported assets.
+  if (
+    supportedLot &&
+    user.collateral.size + user.liabilities.size <= pool.metadata.maxPositions &&
+    collateral.length + 1 === user.collateral.size &&
+    (supportedLot.includes('*') ||
+      [largestCollateral, ...collateral].every(({ assetId }) => supportedLot.includes(assetId)))
+  ) {
+    for (const extra of collateral.splice(0).reverse()) {
+      effectiveCollateral += extra.effectiveAmount;
+      baseCollateral += extra.baseAmount;
+      lot.push(extra.assetId);
+    }
+  }
   let liqPercent = calculateLiqPercent(
     effectiveCollateral,
     baseCollateral,
@@ -309,7 +325,13 @@ export async function checkUsersForLiquidationsAndBadDebt(
           await sorobanHelper.loadUserPositionEstimate(poolId, user);
         updateUser(db, pool, poolUser, poolUserEstimate);
         if (isLiquidatable(poolUserEstimate)) {
-          const newLiq = calculateLiquidation(pool, poolUser.positions, poolUserEstimate, oracle);
+          const newLiq = calculateLiquidation(
+            pool,
+            poolUser.positions,
+            poolUserEstimate,
+            oracle,
+            APP_CONFIG.pools.find((config) => config.poolAddress === poolId)?.supportedLot
+          );
           submissions.push({
             type: WorkSubmissionType.AuctionCreation,
             poolId,
