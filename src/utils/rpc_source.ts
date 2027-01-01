@@ -50,6 +50,10 @@ interface Head {
   server: rpc.Server;
 }
 
+// Allow ordinary differences in ingestion time without letting one provider
+// move the collector arbitrarily far ahead of its peers.
+const MAX_HEAD_LEAD = 8;
+
 export class RpcSource {
   private readonly providers = [APP_CONFIG.rpcURL, ...(APP_CONFIG.fallbackRpcURLs ?? [])].map(
     (url, index) => ({
@@ -61,6 +65,7 @@ export class RpcSource {
     })
   );
   private highWater = 0;
+  private reference?: { ledger: number; at: number };
   private lastIndex = 0;
   private unavailable = false;
 
@@ -86,12 +91,12 @@ export class RpcSource {
           if (
             !Number.isSafeInteger(sequence) ||
             sequence <= 0 ||
+            sequence > 0xffff_ffff ||
             !Number.isFinite(age) ||
-            Math.abs(age) > 30 ||
-            sequence < this.highWater
+            Math.abs(age) > 30
           ) {
             logger.warn(
-              `RPC lag or clock skew at provider ${index}, ledger ${sequence}, age ${age}s`
+              `Invalid or stale RPC head at provider ${index}, ledger ${sequence}, age ${age}s`
             );
             return;
           }
@@ -103,11 +108,38 @@ export class RpcSource {
         }
       })
     );
-    const live = heads.filter((head): head is Head => head !== undefined);
+    // Cross-check before applying cooldowns. The second-highest fresh head
+    // bounds a lone outlier without giving one slow provider a veto over two
+    // consistent providers.
+    const fresh = heads
+      .filter((head): head is Head => head !== undefined)
+      .sort((a, b) => b.ledger - a.ledger);
+    const now = performance.now();
+    // Keep a slower peer as a witness while it can still corroborate the
+    // previous selection. Otherwise allow one ledger per elapsed second.
+    let reference = fresh[1]?.ledger;
+    if (this.reference && (reference === undefined || reference + MAX_HEAD_LEAD < this.highWater)) {
+      reference = this.reference.ledger + (now - this.reference.at) / 1000;
+    } else if (!this.reference && this.providers.length === 1) {
+      reference = fresh[0]?.ledger;
+    }
+    const ceiling = reference === undefined ? 0 : Math.floor(reference) + MAX_HEAD_LEAD;
+    const live = fresh.filter(({ index, ledger }) => {
+      if (ledger < this.highWater || ledger > ceiling) {
+        logger.warn(
+          `Ignoring RPC ${index} ledger ${ledger} outside ${this.highWater} to ${ceiling}`
+        );
+        return false;
+      }
+      return true;
+    });
     const ready = live.filter(({ index }) => this.providers[index].retryAfter <= Date.now());
-    const [best] = (ready.length ? ready : live).sort((a, b) => b.ledger - a.ledger);
-    if (!best) {
-      const reason = 'No current RPC head on the configured Stellar network';
+    const [best] = ready.length ? ready : live;
+    if (!best || reference === undefined) {
+      const reason =
+        reference === undefined && this.providers.length > 1
+          ? 'No current RPC head can be verified. Startup with fallbacks requires two fresh providers'
+          : 'No current RPC head on the configured Stellar network';
       if (!this.unavailable) void sendNotification(reason, NotificationLevel.HIGH);
       this.unavailable = true;
       throw new Error(reason);
@@ -119,6 +151,9 @@ export class RpcSource {
     }
     this.unavailable = false;
     this.lastIndex = best.index;
+    // Don't bank unused time after a long outage or replenish the margin
+    // just because a solo provider reported a higher sequence.
+    this.reference = { ledger: Math.min(best.ledger, reference), at: now };
     this.highWater = best.ledger;
     return best;
   }
