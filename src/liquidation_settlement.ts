@@ -10,7 +10,7 @@ import {
   RequestType,
   ReserveConfigV2,
 } from '@blnt-protocol/blnt-sdk';
-import type { rpc } from '@stellar/stellar-sdk';
+import { Asset, type rpc } from '@stellar/stellar-sdk';
 import { checkFillerSupport, getFillerAvailableBalances } from './filler.js';
 import { APP_CONFIG, PoolConfig } from './utils/config.js';
 import { SorobanHelper, SubmitTransactionOptions } from './utils/soroban_helper.js';
@@ -22,6 +22,27 @@ export const STALE_LIQUIDATION_AGE = 500;
 // even the gross amount is at most 0.000002 tokens per reserve.
 const MAX_SUPPLY = 2n;
 const MIN_OPERATIONAL_B_RATE = 100_000_000_000n; // V3 uses 12 decimals.
+
+// Stellar deducts fees before execution. Leave the filler's existing 50 XLM
+// floor, all planned native transfers and room for a temporary reserve supply.
+export async function liquidationFeeBalance(
+  helper: SorobanHelper,
+  requests: Request[]
+): Promise<number> {
+  const xlm = Asset.native().contractId(APP_CONFIG.networkPassphrase);
+  const balances = await getFillerAvailableBalances([xlm], helper);
+  let available = (balances.get(xlm) ?? 0n) - MAX_SUPPLY;
+  for (const request of requests) {
+    if (
+      request.address.toString() === xlm &&
+      [RequestType.Repay, RequestType.SupplyCollateral, RequestType.Supply].includes(
+        request.request_type
+      )
+    )
+      available -= request.amount;
+  }
+  return available <= 0n ? 0 : Number(available > 0xffffffffn ? 0xffffffffn : available);
+}
 
 function supportedSupply(pool: Pool, index: number, shares: bigint): bigint | undefined {
   const reserve = pool.reserves.get(pool.metadata.reserveList[index]);
@@ -124,6 +145,17 @@ async function completeLiquidation(
   return [...before, ...requests, ...after];
 }
 
+export function checkLiquidationTarget(auction: Auction, nextLedger: number, target: number): void {
+  // A repayment of a now-empty bid would fail or affect pre-existing debt.
+  const zeroAt = auction.data.block + ZERO_BID_AGE;
+  if (
+    !Number.isSafeInteger(target) ||
+    target < nextLedger ||
+    (nextLedger < zeroAt && target >= zeroAt)
+  )
+    throw new RequoteLiquidation();
+}
+
 export function liquidationOptions(
   helper: SorobanHelper,
   config: PoolConfig,
@@ -131,14 +163,8 @@ export function liquidationOptions(
   requests: Request[],
   nextLedger: number
 ): SubmitTransactionOptions {
-  const zeroAt = auction.data.block + ZERO_BID_AGE;
   return {
-    prepareAuthForLedger: (_, target) => {
-      // A repayment of a now-empty bid would fail or affect pre-existing debt.
-      if (target < nextLedger || (nextLedger < zeroAt && target >= zeroAt)) {
-        throw new RequoteLiquidation();
-      }
-    },
+    prepareAuthForLedger: (_, target) => checkLiquidationTarget(auction, nextLedger, target),
     retrySimulation: async (error, ledger) => {
       if (error !== ContractErrorType.InternalReserveNotFound) return undefined;
       const revised = await completeLiquidation(helper, config, auction, ledger, requests);

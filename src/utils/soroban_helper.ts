@@ -26,8 +26,8 @@ import {
   xdr,
 } from '@stellar/stellar-sdk';
 import { Buffer } from 'node:buffer';
-import { FeeBudget, FeeLimitError } from '../liquidation_fees.js';
-import { MissedLedger } from '../liquidation_settlement.js';
+import { FeeBudget, FeeLimitError, inclusionBid } from '../liquidation_fees.js';
+import { MissedLedger, RequoteLiquidation } from '../liquidation_settlement.js';
 import { APP_CONFIG } from './config.js';
 import { bindTransactionToNextLedger, PrepareAuthForLedger } from './ledger_auth.js';
 import { logger } from './logger.js';
@@ -54,7 +54,10 @@ export interface SubmitTransactionOptions {
   feeBudget?: FeeBudget;
   prepareAuthForLedger?: PrepareAuthForLedger;
   // Persist a single-ledger attempt before it can reach the network.
-  beforeSend?: (hash: string, ledger: number) => void;
+  beforeSend?: (hash: string, ledger: number, fee: number) => void;
+  // Refresh the auction and return the spendable fee balance in stroops.
+  revalidate?: (simulationLedger: number) => Promise<number>;
+  beforeRestore?: (fee: number) => void;
   // Replan once, and only after an unsuccessful simulation (before signing).
   retrySimulation?: (error: ContractErrorType, ledger: number) => Promise<string | undefined>;
 }
@@ -219,7 +222,8 @@ export class SorobanHelper {
   async loadAuction(
     poolId: string,
     userId: string,
-    auctionType: number
+    auctionType: number,
+    simulationLedger?: number
   ): Promise<Auction | undefined> {
     try {
       // backstop auctions (bad debt and interest) are stored under a private key, so they
@@ -232,6 +236,8 @@ export class SorobanHelper {
         user: userId,
       });
       const ledgerData = await readLedgerEntries(this.network, ledgerKey);
+      if (simulationLedger !== undefined && ledgerData.latestLedger !== simulationLedger)
+        throw new RequoteLiquidation();
       if (ledgerData.entries.length === 0) {
         return undefined;
       }
@@ -242,6 +248,7 @@ export class SorobanHelper {
       );
       return new Auction(userId, auctionType, auctionData);
     } catch (e) {
+      if (e instanceof RequoteLiquidation) throw e;
       logger.error(`Error loading auction for user: ${userId} in pool: ${poolId} Error: ${e}`);
       throw e;
     }
@@ -578,29 +585,6 @@ export class SorobanHelper {
     }
   }
 
-  // p90 measures previously charged fees. It can raise an auction bid, but
-  // cannot lower a configured bid or hold up a single-ledger fill indefinitely.
-  private async liquidationInclusion(budget: FeeBudget, remaining: number): Promise<number> {
-    const { inclusion, maxInclusionFee } = budget;
-    if (maxInclusionFee === undefined || inclusion >= Math.min(maxInclusionFee, remaining))
-      return inclusion;
-    try {
-      const primary = new rpc.Server(APP_CONFIG.rpcURL, { ...rpcOptions, timeout: 500 });
-      const { sorobanInclusionFee } = await primary.getFeeStats();
-      const market = Number(sorobanInclusionFee.p90);
-      if (!Number.isSafeInteger(market) || market < 0) throw new Error('Invalid p90');
-      // One stroop breaks a tie with a bidder using the same percentile.
-      const target = Math.min(maxInclusionFee, Math.max(inclusion, market + 1));
-      logger.info(
-        `Liquidation inclusion bid in stroops: policy ${inclusion}, p90 ${market}, target ${target}`
-      );
-      return target;
-    } catch {
-      logger.warn(`Soroban p90 unavailable, using liquidation bid of ${inclusion} stroops`);
-      return inclusion;
-    }
-  }
-
   async submitTransaction<T>(
     operation: string,
     keypair: Keypair,
@@ -608,41 +592,32 @@ export class SorobanHelper {
   ): Promise<rpc.Api.GetSuccessfulTransactionResponse & { txHash: string }> {
     const stellarRpc = this.signingServer();
     const cap = APP_CONFIG.maxTransactionFee;
-    let remaining = Math.min(cap, options?.feeBudget?.remaining ?? cap);
-    const budget = options?.feeBudget;
-    const minimum = budget?.minInclusionFee ?? Number(BASE_FEE);
-    let inclusion: number;
-    let account: Account;
-    if (budget) {
-      [account, inclusion] = await Promise.all([
-        this.rpcRequest(stellarRpc.getAccount(keypair.publicKey())),
-        this.liquidationInclusion(budget, remaining),
-      ]);
-    } else {
+    let budget = options?.feeBudget;
+    if (!budget) {
       const { sorobanInclusionFee } = await this.rpcRequest(stellarRpc.getFeeStats());
-      inclusion =
+      const inclusion =
         this.feeLevel === 'high'
           ? Math.max(Number(sorobanInclusionFee.p90), APP_CONFIG.highBaseFee ?? 10000)
           : Math.max(Number(sorobanInclusionFee.p70), APP_CONFIG.baseFee ?? 5000);
-      if (inclusion > remaining)
-        throw new FeeLimitError('RPC inclusion fee exceeds transaction cap');
-      account = await this.rpcRequest(stellarRpc.getAccount(keypair.publicKey()));
+      if (inclusion > cap) throw new FeeLimitError('RPC inclusion fee exceeds transaction cap');
+      budget = { inclusion, remaining: cap };
     }
+    budget = { ...budget, remaining: Math.min(cap, budget.remaining) };
+    const minimum = budget.minInclusionFee ?? Number(BASE_FEE);
     if (
-      !Number.isSafeInteger(inclusion) ||
+      !Number.isSafeInteger(budget.inclusion) ||
       !Number.isSafeInteger(minimum) ||
       minimum < Number(BASE_FEE) ||
-      inclusion < minimum ||
-      !Number.isSafeInteger(remaining) ||
-      remaining < minimum
+      !Number.isSafeInteger(budget.remaining)
     ) {
       throw new FeeLimitError('Invalid inclusion fee or remaining transaction budget');
     }
-    const fee = Math.min(inclusion, remaining).toString();
+    const inclusion = inclusionBid(budget, 0);
+    let account = await this.rpcRequest(stellarRpc.getAccount(keypair.publicKey()));
 
     let tx = new TransactionBuilder(account, {
       networkPassphrase: this.network.passphrase,
-      fee: fee,
+      fee: inclusion.toString(),
       timebounds: { minTime: 0, maxTime: Math.floor(Date.now() / 1000) + 5 * 60 * 1000 },
     })
       .addOperation(xdr.Operation.fromXDR(operation, 'base64'))
@@ -664,30 +639,52 @@ export class SorobanHelper {
         .setSorobanData(simResult.restorePreamble.transactionData.build())
         .addOperation(Operation.restoreFootprint({}))
         .build();
-      this.signWithinLimit(restore_tx, keypair, remaining - minimum);
-      remaining -= Number(restore_tx.fee);
+      if (options?.revalidate)
+        budget.remaining = Math.min(
+          budget.remaining,
+          await options.revalidate(simResult.latestLedger)
+        );
+      const cost = Number(restore_tx.fee);
+      const afterRestore = {
+        ...budget,
+        remaining: budget.remaining - cost,
+        profit: budget.profit && { ...budget.profit, available: budget.profit.available - cost },
+      };
+      // The restore simulation already estimates resources for the fill. Check
+      // that both fit before spending anything on the separate restore.
+      inclusionBid(afterRestore, Number(simResult.transactionData.build().resourceFee));
+      this.signWithinLimit(restore_tx, keypair, budget.remaining - minimum);
+      options?.beforeRestore?.(cost);
+      budget = afterRestore;
       let restore_result = await this.sendTransaction(restore_tx);
       logger.info(`Successfully restored. Tx Hash: ${restore_result.txHash}`);
       account = await this.rpcRequest(stellarRpc.getAccount(keypair.publicKey()));
       tx = new TransactionBuilder(account, {
         networkPassphrase: this.network.passphrase,
-        fee: Math.min(inclusion, remaining).toString(),
+        fee: inclusionBid(budget, 0).toString(),
         timebounds: { minTime: 0, maxTime: Math.floor(Date.now() / 1000) + 5 * 60 * 1000 },
       })
         .addOperation(xdr.Operation.fromXDR(operation, 'base64'))
         .build();
       simResult = await this.rpcRequest(stellarRpc.simulateTransaction(tx));
+      // The SDK also classifies a restore preamble as a successful simulation.
+      // Never sign a fill that still depends on a second restoration.
+      if (rpc.Api.isSimulationRestore(simResult))
+        throw new FeeLimitError('Simulation still requires restoration after the budgeted restore');
     }
 
     if (rpc.Api.isSimulationSuccess(simResult)) {
+      if (options?.revalidate)
+        budget.remaining = Math.min(
+          budget.remaining,
+          await options.revalidate(simResult.latestLedger)
+        );
       const resource = Number(simResult.transactionData.build().resourceFee);
-      const bid = Math.min(inclusion, remaining - resource);
-      if (!Number.isSafeInteger(resource) || resource < 0 || bid < minimum)
-        throw new FeeLimitError(`Resource fee leaves fewer than ${minimum} stroops for inclusion`);
+      const bid = inclusionBid(budget, resource);
       if (bid.toString() !== tx.fee)
         tx = TransactionBuilder.cloneFrom(tx, { fee: bid.toString() }).build();
       logger.info(
-        `Transaction fee in stroops: inclusion ${bid}, resources ${resource}, remaining cap ${remaining}`
+        `Transaction fee in stroops: inclusion ${bid}, resources ${resource}, remaining cap ${budget.remaining}`
       );
       if (options?.prepareAuthForLedger) {
         tx = bindTransactionToNextLedger(
@@ -698,7 +695,9 @@ export class SorobanHelper {
         );
       }
       const assembledTx = rpc.assembleTransaction(tx, simResult).build();
-      this.signWithinLimit(assembledTx, keypair, remaining);
+      if (Number(assembledTx.fee) !== bid + resource)
+        throw new FeeLimitError('Assembled transaction fee differs from simulation');
+      this.signWithinLimit(assembledTx, keypair, budget.remaining);
       if (options?.beforeSend) {
         const bounds = assembledTx.ledgerBounds;
         if (
@@ -708,7 +707,11 @@ export class SorobanHelper {
         ) {
           throw new Error('Expected single-ledger liquidation bounds');
         }
-        options.beforeSend(Buffer.from(assembledTx.hash()).toString('hex'), bounds.minLedger);
+        options.beforeSend(
+          Buffer.from(assembledTx.hash()).toString('hex'),
+          bounds.minLedger,
+          Number(assembledTx.fee)
+        );
       }
       return await this.sendTransaction(assembledTx, !!options?.beforeSend);
     } else {
@@ -716,9 +719,9 @@ export class SorobanHelper {
       const replacement = await options?.retrySimulation?.(error.type, simResult.latestLedger);
       if (replacement) {
         return this.submitTransaction(replacement, keypair, {
-          feeBudget: { inclusion, remaining, minInclusionFee: minimum },
-          prepareAuthForLedger: options?.prepareAuthForLedger,
-          beforeSend: options?.beforeSend,
+          ...options,
+          feeBudget: budget,
+          retrySimulation: undefined,
         });
       }
       logger.error(`Tx failed to simulate: ${ContractErrorType[error.type]}`);

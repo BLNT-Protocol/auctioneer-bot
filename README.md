@@ -79,7 +79,7 @@ The bidder samples open liquidations every five ledgers once the quoted fill is 
 
 The bidder saves the transaction hash, target ledger and quote in SQLite before broadcasting a single-ledger liquidation fill. After an uncertain response it checks the hash on subsequent ledgers and on startup, even if the auction has closed. A confirmed success records the fill and queues the normal unwind. A failed transaction or a missing hash within the RPC server's history after the target ledger closes releases the attempt for fresh pricing. Logs distinguish submission and execution outcomes from the observed auction state. A closed auction alone does not establish who filled it.
 
-Normal startup runs `db/setup_db.sh` and adds the `pending_liquidations` table to existing databases. Keep the same database across restarts. If an alert reports that a transaction cannot be reconciled, check the transaction hash and target ledger against a provider with coverage and verify the configured network, pool and filler. The bot retains unresolved attempts and suppresses replacement bids for those auction instances. Recovery uses the original quote for value estimates. Unwind jobs still use the existing in-memory queue.
+Normal startup runs `db/setup_db.sh` and adds the `pending_liquidations` and `liquidation_fees` tables to existing databases. Keep the same database across restarts. If an alert reports that a transaction cannot be reconciled, check the transaction hash and target ledger against a provider with coverage and verify the configured network, pool and filler. The bot retains unresolved attempts and suppresses replacement bids for those auction instances. Recovery uses the original quote for value estimates. Unwind jobs still use the existing in-memory queue.
 
 #### Ledger gaps and RPC failover
 
@@ -101,33 +101,37 @@ After confirmed non-inclusion, the bidder immediately queues a fresh calculation
 
 #### Transaction fee limits
 
-The top-level `maxTransactionFee` defaults to **1,000,000 stroops (0.1 XLM)**. This limit always applies to both signing accounts, including classic payments, auction creation, fills, claims, cleanup and unwinds. A Soroban attempt shares one budget across automatic restoration, revised simulation and the final operation. The bot checks the assembled fee including resources before every signature. Separate submissions and subsequent retries each have their own budget. The cap does not limit aggregate spending or asset transfers.
+The top-level `maxTransactionFee` defaults to **1,000,000 stroops (0.1 XLM)**. It caps the assembled fee for both signing accounts across every transaction type, including classic payments, auction creation, fills, claims, cleanup and unwinds. A Soroban attempt shares one budget across automatic restoration, revised simulation and the final operation. Raising the global limit exposes other operations to higher fees too.
 
-The following settings in `data/config.json` are independent. Set a lower `maxTransactionFee` if appropriate. Omitting `liquidationFees` retains percentile-based pricing under the global cap.
+Omit `liquidationFees` to keep percentile pricing under the global cap. To bid against a known rate for BLNT V3 user liquidation fills, configure the optional policy in `data/config.json`. The example uses a 25,001 stroop minimum to exceed a competing bid of 25,000 stroops per operation.
 
 ```json
 {
-  "fallbackRpcURLs": ["https://backup.example.com"],
   "maxTransactionFee": 1000000,
   "liquidationFees": {
-    "profitBps": 50,
+    "profitBps": 8500,
+    "slippageBps": 100,
+    "unwindFeeReserve": 1000000,
     "minInclusionFee": 25001,
     "maxInclusionFee": 50000,
-    "maxTransactionFee": 200000
+    "maxTransactionFee": 200000,
+    "maxAuctionFee": 300000
   }
 }
 ```
 
-The optional `liquidationFees` policy affects BLNT V3 user liquidation fills only. Stellar [fee statistics](https://developers.stellar.org/docs/data/apis/rpc/api-reference/methods/getFeeStats) summarize fees paid on past ledgers. They do not reveal a competing bidder's maximum for the next ledger. A higher bid can help during congestion. It cannot guarantee inclusion, execution order or a successful fill.
+The bot offers the highest affordable inclusion fee. [Historical p90](https://developers.stellar.org/docs/data/apis/rpc/api-reference/methods/getFeeStats), `baseFee` and `highBaseFee` have no effect on this policy. **The bot defers a fill if it cannot afford `minInclusionFee`** (default 100 stroops). Setting the minimum equal to the maximum requires that exact bid.
 
-The bot targets the highest of the following bids, subject to the inclusion and total fee limits.
+1. Price the planned fill percentage and ledger in XLM. Use the lower lot value and higher debt between the quote and the scaled token amounts. Round the lot down and debt up to stroops.
+2. Subtract the debt, a slippage allowance on the lot, the estimated unwind fee, prior auction spending, automatic restoration and simulated fill resources.
+3. Multiply the remaining margin by `profitBps / 10000` and round down. The example allows up to 85%. Cap the result at `maxInclusionFee` and the room left after resources under the global, transaction, auction and wallet limits.
+4. Before signing, verify the same auction amounts on the primary at the simulation ledger and recheck prices and spendable XLM. Leave 50 XLM plus planned native transfers and two stroops for temporary supply. Requote changed auctions. Missing, future, nonpositive or older-than-five-minute prices prevent signing.
 
-- The optional `minInclusionFee` (default 100 stroops). The example assumes a competing single-operation bid of 25,000 stroops. A minimum of 25,001 exceeds it even when p90 is much lower.
-- The primary RPC's Soroban p90 plus one stroop. The lookup runs alongside the account read with a 500 ms timeout. If it fails, the other inputs still apply. Set the minimum equal to `maxInclusionFee` for a fixed bid that skips this lookup.
-- `baseFee`. If estimated profit exceeds 10 oracle units, the bot uses the larger of `baseFee` and `highBaseFee`.
-- `profitBps` basis points of estimated gross profit on the planned fill, converted to XLM and rounded down to stroops. Missing, nonpositive, future-dated or older-than-five-minute prices disable this component, as does nonpositive estimated profit.
+All settings are integers. Required fields are `profitBps` (1–10,000), `maxInclusionFee` (at least 100) and `maxTransactionFee` (at least the inclusion maximum). A previous fixed-bid configuration with `profitBps: 0` now requires a positive limit. Optional `slippageBps` defaults to 100 (1% of the lot) and `unwindFeeReserve` to 1,000,000 stroops. Both can be set to zero. The slippage allowance is independent of the swap setting `slippage`.
 
-All fee fields are integers. The three required fields are `profitBps` (0 to 10,000), `maxInclusionFee` (at least 100 stroops) and `maxTransactionFee` (at least the inclusion limit). The smaller of the global and liquidation total limits applies. Leave room for resource fees and any automatic restoration. The bot reduces its bid to fit these limits and defers the fill if it cannot afford the configured minimum. A fixed minimum applies even to small fills and can exceed estimated profit.
+`maxAuctionFee` defaults to the liquidation `maxTransactionFee`. It limits cumulative fill and restore fees for the same network, pool, borrower and auction start across retries, partial fills and restarts using the same SQLite database. The bot reserves the signed fill fee before broadcast. A verified miss releases it. A confirmed success or failure counts the reported charge. An uncertain receipt, invalid charge or separate restore retains the full reserved amount. A replacement auction gets a new budget. Separate databases do not share a limit.
+
+**A profitable estimate can still lose money.** A competing fill in the execution ledger can shrink the lot or invalidate the transaction. [Stellar charges fees on a failed execution](https://developers.stellar.org/docs/learn/fundamentals/fees-resource-limits-metering#when-a-transaction-fails). A higher bid cannot guarantee inclusion or execution order. Unwind costs and slippage are estimates. Actual unwind and cleanup transactions have their own global fee limits. The auction limit does not cover these separate operations or asset losses.
 
 ### Configuration
 
@@ -142,6 +146,7 @@ YieldBlent pools, please see [example.config.json](./example.config.json).
 | `rpcURL`                       | Trusted primary Soroban RPC endpoint for signing and reconciliation. |
 | `fallbackRpcURLs`              | Optional array of additional observation endpoints on the same network. |
 | `maxTransactionFee`            | Total fee ceiling for each submission attempt, from 100 to 4,294,967,295 stroops. Defaults to 1,000,000. |
+| `liquidationFees`              | Optional profit and cumulative fee limits for user liquidation fills. See [Transaction fee limits](#transaction-fee-limits). |
 | `networkPassphrase`            | The network passphrase identifying the Stellar network.                                                                                                                                                                                                                                                                                                                                                          |
 | `backstopAddress`              | The address of the BLNT v3 backstop contract.                                                                                                                                                                                                                                                                                                                                                                    |
 | `usdcAddress`                  | The address of the USDC token contract.                                                                                                                                                                                                                                                                                                                                                                          |

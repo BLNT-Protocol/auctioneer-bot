@@ -15,7 +15,7 @@ import { SorobanHelper } from '../../src/utils/soroban_helper';
 import { APP_CONFIG } from '../../src/utils/config';
 import { useRpc } from '../../src/utils/rpc_source';
 import { FeeLimitError } from '../../src/liquidation_fees';
-import { MissedLedger } from '../../src/liquidation_settlement';
+import { MissedLedger, RequoteLiquidation } from '../../src/liquidation_settlement';
 
 jest.mock('../../src/utils/config.js', () => ({
   APP_CONFIG: {
@@ -117,7 +117,11 @@ describe('SorobanHelper simulation retry', () => {
     const signed = send.mock.calls[0][0] as Transaction;
     expect(signed.ledgerBounds).toEqual({ minLedger: 126, maxLedger: 127 });
     expect(beforeSend).toHaveBeenCalledTimes(1);
-    expect(beforeSend).toHaveBeenCalledWith(Buffer.from(signed.hash()).toString('hex'), 126);
+    expect(beforeSend).toHaveBeenCalledWith(
+      Buffer.from(signed.hash()).toString('hex'),
+      126,
+      Number(signed.fee)
+    );
     expect(beforeSend.mock.invocationCallOrder[0]).toBeLessThan(send.mock.invocationCallOrder[0]);
     expect(signed.signatures).toHaveLength(1);
     expect(signed.operations).toEqual(simulate.mock.calls[1][0].operations);
@@ -258,48 +262,47 @@ describe('SorobanHelper simulation retry', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it.each([
-    // p90, policy quote, expected signed inclusion (excluding resources)
-    ['12000', 25001, 25001],
-    ['38000', 25001, 38001],
-    ['30000', 45000, 45000],
-    ['65000', 25001, 50000],
-    ['bad', 25001, 25001],
-    [undefined, 25001, 25001],
-  ] as const)(
-    'prices a liquidation with p90 %s and policy quote %i at %i stroops',
-    async (p90, inclusion, expected) => {
-      useRpc(1);
+  it.each(['10', '38000', '65000', '4294967295'])(
+    'keeps a hard profit ceiling even with a high base fee and p90 of %s',
+    async (p90) => {
       const { helper, op, key, simulate, send } = fixture();
+      helper.setFeeLevel('high');
+      jest.replaceProperty(APP_CONFIG, 'highBaseFee', 100000);
       const stats = jest.mocked(rpc.Server.prototype.getFeeStats);
-      if (p90 === undefined) stats.mockRejectedValue(new Error('timeout'));
-      else stats.mockResolvedValue({ sorobanInclusionFee: { p90 } } as rpc.Api.GetFeeStatsResponse);
+      stats.mockResolvedValue({ sorobanInclusionFee: { p90 } } as rpc.Api.GetFeeStatsResponse);
       simulate.mockReset().mockResolvedValue(simulated(1700));
       const feeBudget = {
-        inclusion,
+        inclusion: 50000,
         minInclusionFee: 25001,
-        maxInclusionFee: 50000,
         remaining: 200000,
+        profit: { available: 40000, bps: 8500 },
       };
       await expect(helper.submitTransaction(op, key, { feeBudget })).rejects.toThrow('mock send');
-      expect(stats.mock.contexts[0]).toHaveProperty('serverURL.origin', APP_CONFIG.rpcURL);
+      expect(stats).not.toHaveBeenCalled();
       const signed = send.mock.calls[0][0];
       expect(signed.signatures).toHaveLength(1);
-      expect(Number(signed.fee) - 1700).toBe(expected);
+      expect(Number(signed.fee) - 1700).toBe(32555);
     }
   );
 
-  it('uses a fixed liquidation bid without waiting for fee statistics', async () => {
+  it('requires the exact configured minimum after resources and never signs below it', async () => {
     const { helper, op, key, simulate, send } = fixture();
-    simulate.mockReset().mockResolvedValue(simulated(1700));
+    const sign = jest.spyOn(key, 'sign');
+    simulate
+      .mockReset()
+      .mockResolvedValueOnce(simulated(1701))
+      .mockResolvedValueOnce(simulated(1700));
     const feeBudget = {
-      inclusion: 25001,
+      inclusion: 50000,
       minInclusionFee: 25001,
-      maxInclusionFee: 25001,
-      remaining: 30000,
+      remaining: 100000,
+      profit: { available: 51702, bps: 5000 },
     };
+    await expect(helper.submitTransaction(op, key, { feeBudget })).rejects.toBeInstanceOf(
+      FeeLimitError
+    );
+    expect(sign).not.toHaveBeenCalled();
     await expect(helper.submitTransaction(op, key, { feeBudget })).rejects.toThrow('mock send');
-    expect(rpc.Server.prototype.getFeeStats).not.toHaveBeenCalled();
     expect(send.mock.calls[0][0].fee).toBe('26701');
   });
 
@@ -312,7 +315,7 @@ describe('SorobanHelper simulation retry', () => {
     const feeBudget = {
       inclusion,
       minInclusionFee: inclusion,
-      maxInclusionFee: inclusion,
+      profit: { available: 4_284_200_000, bps: 8500 },
       remaining: inclusion + resource,
     };
     simulate.mockReset().mockResolvedValue(simulated(resource));
@@ -327,6 +330,43 @@ describe('SorobanHelper simulation retry', () => {
     expect(Number(signed.fee) - resource).toBe(3_450_000_001);
   });
 
+  it('requires fresh auction state and spendable XLM before signing a profitable quote', async () => {
+    const { helper, op, key, simulate, send } = fixture();
+    const sign = jest.spyOn(key, 'sign');
+    simulate.mockReset().mockResolvedValue(simulated(1000));
+    const feeBudget = {
+      inclusion: 50000,
+      minInclusionFee: 25001,
+      remaining: 100000,
+      profit: { available: 100000, bps: 8500 },
+    };
+    const revalidate = jest
+      .fn()
+      .mockRejectedValueOnce(new RequoteLiquidation())
+      .mockResolvedValueOnce(26000)
+      .mockResolvedValueOnce(26001);
+    const submit = () => helper.submitTransaction(op, key, { feeBudget, revalidate });
+    await expect(submit()).rejects.toBeInstanceOf(RequoteLiquidation);
+    expect(revalidate).toHaveBeenCalledWith(125);
+    await expect(submit()).rejects.toBeInstanceOf(FeeLimitError);
+    expect(sign).not.toHaveBeenCalled();
+    await expect(submit()).rejects.toThrow('mock send');
+    expect(send.mock.calls[0][0].fee).toBe('26001');
+  });
+
+  it.each([124, 126])(
+    'requires the primary auction read at ledger %i to match the simulation ledger',
+    async (latestLedger) => {
+      const { helper, key } = fixture();
+      jest
+        .spyOn(rpc.Server.prototype, 'getLedgerEntries')
+        .mockResolvedValue({ latestLedger, entries: [] });
+      await expect(helper.loadAuction(COMET, key.publicKey(), 0, 125)).rejects.toBeInstanceOf(
+        RequoteLiquidation
+      );
+    }
+  );
+
   it('preserves the minimum after revised simulation and refuses to sign an underbid', async () => {
     const { helper, op, key, retrySimulation, simulate, send } = fixture();
     const sign = jest.spyOn(key, 'sign');
@@ -334,13 +374,13 @@ describe('SorobanHelper simulation retry', () => {
     const feeBudget = {
       inclusion: 25001,
       minInclusionFee: 25001,
-      maxInclusionFee: 50000,
-      remaining: 30000,
+      profit: { available: 55001, bps: 5000 },
+      remaining: 100000,
     };
     await expect(
       helper.submitTransaction(op, key, { feeBudget, retrySimulation })
     ).rejects.toBeInstanceOf(FeeLimitError);
-    expect(rpc.Server.prototype.getFeeStats).toHaveBeenCalledTimes(1);
+    expect(rpc.Server.prototype.getFeeStats).not.toHaveBeenCalled();
     expect(retrySimulation).toHaveBeenCalledTimes(1);
     expect(sign).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
@@ -359,8 +399,8 @@ describe('SorobanHelper simulation retry', () => {
     const feeBudget = {
       inclusion: 25001,
       minInclusionFee: 25001,
-      maxInclusionFee: 50000,
-      remaining: 30000,
+      profit: { available: 55001, bps: 5000 },
+      remaining: 100000,
     };
     await expect(helper.submitTransaction(op, key, { feeBudget })).rejects.toBeInstanceOf(
       FeeLimitError
@@ -447,6 +487,40 @@ describe('SorobanHelper simulation retry', () => {
     expect(beforeSend).not.toHaveBeenCalled();
   });
 
+  it('does not sign the fill when re-simulation still requires restoration', async () => {
+    const { helper, op, key, simulate, send } = fixture();
+    simulate.mockReset().mockResolvedValue({
+      ...simulated(1000),
+      restorePreamble: {
+        minResourceFee: '2000',
+        transactionData: new SorobanDataBuilder().setResourceFee(2000),
+      },
+    });
+    send.mockResolvedValueOnce({
+      status: 'PENDING',
+      hash: 'restore',
+    } as rpc.Api.SendTransactionResponse);
+    jest.spyOn(rpc.Server.prototype, 'getTransaction').mockResolvedValueOnce({
+      status: 'SUCCESS',
+      txHash: 'restore',
+      ledger: 124,
+      resultXdr: { toXDR: () => '' },
+    } as unknown as rpc.Api.GetSuccessfulTransactionResponse);
+    const beforeRestore = jest.fn();
+    const beforeSend = jest.fn();
+    await expect(
+      helper.submitTransaction(op, key, {
+        feeBudget: { inclusion: 50000, remaining: 100000, profit: { available: 40000, bps: 8500 } },
+        beforeRestore,
+        beforeSend,
+        prepareAuthForLedger: jest.fn(),
+      })
+    ).rejects.toBeInstanceOf(FeeLimitError);
+    expect(beforeRestore).toHaveBeenCalledWith(3000);
+    expect(beforeSend).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it('deducts an automatic restoration before sizing the final transaction', async () => {
     const { helper, op, key, simulate, send } = fixture();
     simulate
@@ -477,6 +551,52 @@ describe('SorobanHelper simulation retry', () => {
       })
     ).rejects.toThrow('mock send');
     expect(send.mock.calls.map(([tx]) => tx.fee)).toEqual(['3000', '7000']);
+  });
+
+  it('passes the reduced profit and reservation hooks through restore and simulation retry', async () => {
+    const { helper, op, key, simulate, send, failure, retrySimulation } = fixture();
+    simulate
+      .mockReset()
+      .mockResolvedValueOnce({
+        ...simulated(1000),
+        restorePreamble: {
+          minResourceFee: '2000',
+          transactionData: new SorobanDataBuilder().setResourceFee(2000),
+        },
+      })
+      .mockResolvedValueOnce(failure(1209))
+      .mockResolvedValueOnce(simulated(5000));
+    send.mockResolvedValueOnce({
+      status: 'PENDING',
+      hash: 'restore',
+    } as rpc.Api.SendTransactionResponse);
+    jest.spyOn(rpc.Server.prototype, 'getTransaction').mockResolvedValueOnce({
+      status: 'SUCCESS',
+      txHash: 'restore',
+      ledger: 124,
+      resultXdr: { toXDR: () => '' },
+    } as unknown as rpc.Api.GetSuccessfulTransactionResponse);
+    const revalidate = jest.fn().mockResolvedValue(100000);
+    const beforeRestore = jest.fn();
+    const beforeSend = jest.fn();
+    await expect(
+      helper.submitTransaction(op, key, {
+        feeBudget: { inclusion: 50000, remaining: 100000, profit: { available: 40000, bps: 8500 } },
+        retrySimulation,
+        prepareAuthForLedger: jest.fn(),
+        revalidate,
+        beforeRestore,
+        beforeSend,
+      })
+    ).rejects.toThrow('mock send');
+    expect(revalidate).toHaveBeenCalledTimes(2);
+    expect(beforeRestore).toHaveBeenCalledWith(3000);
+    expect(beforeRestore.mock.invocationCallOrder[0]).toBeLessThan(
+      send.mock.invocationCallOrder[0]
+    );
+    // 85% of (40000 - 3000 - 5000) plus 5000 resources.
+    expect(beforeSend).toHaveBeenCalledWith(expect.any(String), 126, 32200);
+    expect(send.mock.calls.map(([tx]) => tx.fee)).toEqual(['3000', '32200']);
   });
 
   it('retains the global budget through restoration and a revised simulation without a liquidation policy', async () => {

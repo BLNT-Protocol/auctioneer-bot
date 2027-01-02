@@ -2,6 +2,7 @@ import {
   Auction,
   ContractError,
   ContractErrorType,
+  Pool,
   PoolContractV2,
   FixedMath,
   PoolUser,
@@ -24,7 +25,7 @@ import { AuctioneerDatabase, AuctionEntry, AuctionType, FilledAuctionEntry } fro
 import { logger } from '../src/utils/logger';
 import { sendNotification } from '../src/utils/notifier';
 import { SorobanHelper } from '../src/utils/soroban_helper';
-import { inMemoryAuctioneerDb, mockPool, mockPoolOracle } from './helpers/mocks';
+import { inMemoryAuctioneerDb, mockPool, mockPoolOracle, XLM } from './helpers/mocks';
 import { stringify } from '../src/utils/json';
 import { Api } from '@stellar/stellar-sdk/rpc';
 import { APP_CONFIG } from '../src/utils/config';
@@ -224,7 +225,7 @@ describe('BidderSubmitter', () => {
       const bid = quotedLiquidation();
       bidderSubmitter.addSubmission = jest.fn();
       mockedSorobanHelper.submitTransaction.mockImplementationOnce(async (_, __, options) => {
-        options!.beforeSend!(hash, 1000);
+        options!.beforeSend!(hash, 1000, 6000);
         return { txHash: hash, ledger: 1000, createdAt: 123 } as any;
       });
       await bidderSubmitter.submit(bid);
@@ -252,7 +253,7 @@ describe('BidderSubmitter', () => {
       const bid = quotedLiquidation();
       const entry = bid.auctionEntry;
       mockedSorobanHelper.submitTransaction.mockImplementationOnce(async (_, __, options) => {
-        options!.beforeSend!(hash, 1000);
+        options!.beforeSend!(hash, 1000, 6000);
         throw new Error('lost response');
       });
       expect(await bidderSubmitter.submit(bid)).toBe(true);
@@ -278,7 +279,7 @@ describe('BidderSubmitter', () => {
       mockDb.setAuctionEntry(bid.auctionEntry);
       bidderSubmitter.processing = true;
       mockedSorobanHelper.submitTransaction.mockImplementationOnce(async (_, __, options) => {
-        options!.beforeSend!(hash, 1000);
+        options!.beforeSend!(hash, 1000, 6000);
         throw new MissedLedger(expired);
       });
       await bidderSubmitter.submit(bid);
@@ -295,7 +296,7 @@ describe('BidderSubmitter', () => {
       expect(mockedSorobanHelper.submitTransaction).toHaveBeenCalledTimes(1);
       mockedSorobanHelper.loadLatestLedger.mockResolvedValueOnce(1000);
       mockedSorobanHelper.submitTransaction.mockImplementationOnce(async (_, __, options) => {
-        options!.beforeSend!('new-hash', 1001);
+        options!.beforeSend!('new-hash', 1001, 6000);
         throw new Error('response unavailable');
       });
       await bidderSubmitter.submit(next);
@@ -343,7 +344,7 @@ describe('BidderSubmitter', () => {
         const bid = quotedLiquidation();
         mockDb.setAuctionEntry(bid.auctionEntry);
         mockedSorobanHelper.submitTransaction.mockImplementationOnce(async (_, __, options) => {
-          options!.beforeSend!(hash, 1000);
+          options!.beforeSend!(hash, 1000, 6000);
           throw new MissedLedger({
             ...expired,
             oldestLedger: oldestLedger as number,
@@ -356,25 +357,171 @@ describe('BidderSubmitter', () => {
       }
     );
 
-    it('passes the configured liquidation fee cap and defers an unaffordable fill', async () => {
-      const bid = quotedLiquidation();
+    function configureFees() {
       APP_CONFIG.liquidationFees = {
-        profitBps: 500,
+        profitBps: 8500,
         minInclusionFee: 2500,
         maxInclusionFee: 3000,
         maxTransactionFee: 10000,
       };
-      mockedSorobanHelper.loadPoolOracle.mockResolvedValueOnce(mockPoolOracle);
+      const timestamp = Math.floor(Date.now() / 1000);
+      mockDb.setPriceEntries([
+        { asset_id: XLM, price: 0.25, timestamp },
+        { asset_id: 'USD', price: 1, timestamp },
+      ]);
+      const units = (amount: bigint) => Number(amount) / 10;
+      mockedSorobanHelper.loadPool.mockResolvedValue({
+        reserves: new Map([
+          ['USD', { toAssetFromBTokenFloat: units, toAssetFromDTokenFloat: units }],
+        ]),
+      } as unknown as Pool);
+      mockedSorobanHelper.loadPoolOracle.mockResolvedValue(mockPoolOracle);
+      mockedGetFilledAvailableBalances.mockResolvedValue(new Map([[XLM, 1_0000000n]]));
+    }
+
+    it('passes the configured liquidation fee cap and defers an unaffordable fill', async () => {
+      configureFees();
+      const bid = quotedLiquidation();
       mockedSorobanHelper.submitTransaction.mockRejectedValueOnce(new FeeLimitError('over cap'));
       expect(await bidderSubmitter.submit(bid)).toBe(true);
       expect(mockedSorobanHelper.submitTransaction.mock.calls[0][2]?.feeBudget).toEqual({
         inclusion: 3000,
         minInclusionFee: 2500,
-        maxInclusionFee: 3000,
         remaining: 10000,
+        profit: { available: 30600000, bps: 8500 },
       });
       expect(bidderSubmitter.isDeferred(bid.auctionEntry, 1000)).toBe(true);
       expect(mockDb.pendingLiquidationEntries()).toHaveLength(0);
+    });
+
+    it.each(['partial', 'closed', 'price', 'stale'])(
+      'discards a simulated quote on a %s change before signing',
+      async (change) => {
+        configureFees();
+        const bid = quotedLiquidation();
+        const broadcast = jest.fn();
+        mockedSorobanHelper.submitTransaction.mockImplementationOnce(async (_, __, options) => {
+          if (change === 'partial') {
+            mockedSorobanHelper.loadAuction.mockResolvedValueOnce(
+              new Auction(bid.auctionEntry.user_id, AuctionType.Liquidation, {
+                block: 800,
+                bid: new Map([['USD', 100n]]),
+                lot: new Map([['USD', 200n]]),
+              })
+            );
+          } else if (change === 'closed') {
+            mockedSorobanHelper.loadAuction.mockResolvedValueOnce(undefined);
+          } else {
+            mockDb.setPriceEntries([
+              {
+                asset_id: XLM,
+                price: 0.5,
+                timestamp: Math.floor(Date.now() / 1000) - (change === 'stale' ? 301 : 0),
+              },
+            ]);
+          }
+          await options!.revalidate!(999);
+          broadcast();
+          throw new Error('invalidated quote sent');
+        });
+        expect(await bidderSubmitter.submit(bid)).toBe(true);
+        expect(mockedSorobanHelper.submitTransaction).toHaveBeenCalledTimes(1);
+        expect(broadcast).not.toHaveBeenCalled();
+        expect(mockDb.pendingLiquidationEntries()).toHaveLength(0);
+      }
+    );
+
+    it.each([
+      ['SUCCESS', 1500n, 1500],
+      ['FAILED', 4000n, 4000],
+      ['FAILED', undefined, 6000],
+      ['FAILED', -1n, 6000],
+      ['FAILED', 10000n, 6000],
+      ['NOT_FOUND', undefined, 0],
+    ] as const)(
+      'settles a reserved fee once after restart for %s with fee %s',
+      async (status, feeCharged, expected) => {
+        configureFees();
+        const bid = await interrupted();
+        const entry = bid.auctionEntry;
+        const network = APP_CONFIG.networkPassphrase;
+        const restarted = new BidderSubmitter(mockDb);
+        restarted.processing = true;
+        expect(mockDb.liquidationSpent(entry, network)).toBe(6000);
+        expect(mockDb.liquidationSpent({ ...entry, start_block: 801 }, network)).toBe(0);
+        expect(mockDb.liquidationSpent(entry, 'other network')).toBe(0);
+        mockedSorobanHelper.lookupTransaction.mockResolvedValueOnce({
+          ...expired,
+          latestLedger: 999,
+        });
+        await restarted.submit(bid);
+        expect(mockDb.liquidationSpent(entry, network)).toBe(6000);
+        mockedSorobanHelper.lookupTransaction.mockResolvedValueOnce({
+          ...expired,
+          status,
+          ledger: 1000,
+          createdAt: 120,
+          resultXdr: { feeCharged },
+        } as any);
+        await restarted.submit(bid);
+        expect(mockDb.getPendingLiquidation(entry)).toBeUndefined();
+        expect(mockDb.resolveLiquidation(hash, 'not-included')).toBe(false);
+        expect(mockDb.liquidationSpent(entry, network)).toBe(expected);
+      }
+    );
+
+    it('shares one allowance across restores, failures, restarts and the remaining auction', async () => {
+      configureFees();
+      const bid = quotedLiquidation();
+      const entry = bid.auctionEntry;
+      const network = APP_CONFIG.networkPassphrase;
+      mockedSorobanHelper.submitTransaction.mockImplementationOnce(async (_, __, options) => {
+        options!.beforeRestore!(3000);
+        options!.beforeSend!(hash, 1000, 6000);
+        throw new Error('lost response');
+      });
+      await bidderSubmitter.submit(bid);
+      expect(mockDb.liquidationSpent(entry, network)).toBe(9000);
+      mockedSorobanHelper.lookupTransaction.mockResolvedValueOnce({
+        status: 'FAILED',
+        txHash: hash,
+        ledger: 1000,
+        resultXdr: { feeCharged: 5000n },
+      } as any);
+      mockedSorobanHelper.loadAuction.mockResolvedValue(
+        new Auction(entry.user_id, AuctionType.Liquidation, {
+          block: 800,
+          bid: new Map([['USD', 150n]]),
+          lot: new Map([['USD', 300n]]),
+        })
+      );
+      await bidderSubmitter.submit(bid);
+      expect(mockDb.liquidationSpent(entry, network)).toBe(8000);
+      const restarted = new BidderSubmitter(mockDb);
+      await restarted.submit(bid);
+      expect(restarted.isDeferred(entry, 1000)).toBe(true);
+      expect(mockedSorobanHelper.submitTransaction).toHaveBeenCalledTimes(1);
+    });
+
+    it('rejects stale spend and rolls back the debit on a duplicate pending attempt', async () => {
+      configureFees();
+      const bid = await interrupted();
+      const entry = bid.auctionEntry;
+      const network = APP_CONFIG.networkPassphrase;
+      const attempt = mockDb.getPendingLiquidation(entry)!;
+      expect(() => mockDb.reserveLiquidationFee(entry, network, 0, 1000)).toThrow(FeeLimitError);
+      expect(() =>
+        mockDb.savePendingLiquidation({ ...attempt, hash: 'duplicate' }, 6000)
+      ).toThrow();
+      expect(mockDb.liquidationSpent(entry, network)).toBe(6000);
+      jest.mocked(mockDb.setFilledAuctionEntry).mockImplementationOnce(() => {
+        throw new Error('disk full');
+      });
+      expect(() => mockDb.resolveLiquidation(hash, 1500n, {} as FilledAuctionEntry)).toThrow(
+        'disk full'
+      );
+      expect(mockDb.liquidationSpent(entry, network)).toBe(6000);
+      expect(mockDb.getPendingLiquidation(entry)).toEqual(attempt);
     });
 
     it('recovers a missing response after restart and auction removal exactly once', async () => {

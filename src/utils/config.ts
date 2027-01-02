@@ -47,9 +47,12 @@ export interface PoolConfig {
 
 export interface LiquidationFees {
   profitBps: number;
+  slippageBps?: number;
+  unwindFeeReserve?: number;
   minInclusionFee?: number;
   maxInclusionFee: number;
   maxTransactionFee: number;
+  maxAuctionFee?: number;
 }
 
 export interface AppConfig {
@@ -110,8 +113,13 @@ function validLiquidationFees(fees: LiquidationFees, globalCap: number): boolean
   return (
     !!fees &&
     Number.isSafeInteger(fees.profitBps) &&
-    fees.profitBps >= 0 &&
+    fees.profitBps > 0 &&
     fees.profitBps <= 10000 &&
+    (fees.slippageBps === undefined ||
+      (validFee(fees.slippageBps, 0) && fees.slippageBps < 10000)) &&
+    (fees.unwindFeeReserve === undefined || validFee(fees.unwindFeeReserve, 0)) &&
+    (fees.maxAuctionFee === undefined ||
+      validFee(fees.maxAuctionFee, fees.minInclusionFee ?? 100)) &&
     validFee(fees.maxInclusionFee, 100) &&
     (fees.minInclusionFee === undefined ||
       (validFee(fees.minInclusionFee, 100) &&

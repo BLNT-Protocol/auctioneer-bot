@@ -90,8 +90,13 @@ describe('validateAppConfig', () => {
     expect(config.maxTransactionFee).toBe(20000);
   });
 
-  it('allows a fixed liquidation bid but rejects an invalid or unaffordable minimum', () => {
-    const fees = { profitBps: 0, maxInclusionFee: 50000, maxTransactionFee: 200000 };
+  it('keeps the liquidation minimum subject to the transaction and auction limits', () => {
+    const fees = {
+      profitBps: 8500,
+      maxAuctionFee: 250000,
+      maxInclusionFee: 50000,
+      maxTransactionFee: 200000,
+    };
     const config = (minInclusionFee: unknown) => ({
       ...buildConfig(),
       liquidationFees: { ...fees, minInclusionFee },
@@ -154,6 +159,13 @@ describe('validateAppConfig', () => {
       {},
       { ...valid, profitBps: 10001 },
       { ...valid, profitBps: -1 },
+      { ...valid, profitBps: 0 },
+      { ...valid, slippageBps: -1 },
+      { ...valid, slippageBps: 10000 },
+      { ...valid, unwindFeeReserve: -1 },
+      { ...valid, unwindFeeReserve: 0.5 },
+      { ...valid, minInclusionFee: 500, maxAuctionFee: 499 },
+      { ...valid, maxAuctionFee: 2 ** 32 },
       { ...valid, maxInclusionFee: 100.5 },
       { ...valid, maxInclusionFee: 99 },
       { ...valid, maxTransactionFee: 4999 },
