@@ -37,7 +37,7 @@ export function initializeCollector(db: AuctioneerDatabase, head: SelectedHead):
   if (head.primaryLedger === undefined) throw new Error('Missing primary RPC startup ledger');
   db.setStatusEntry({
     name: 'collector',
-    latest_ledger: Math.min(head.primaryLedger, head.ledger) - 1,
+    latest_ledger: Math.min(head.primaryLedger, head.dispatchLedger) - 1,
   });
 }
 
@@ -49,7 +49,7 @@ export async function runCollector(
   poolEventHandler: PoolEventHandler
 ) {
   const timer = Date.now();
-  const { ledger: latestLedger, primaryLedger } = head;
+  const { dispatchLedger: latestLedger, primaryLedger } = head;
   const statusEntry = db.getStatusEntry('collector');
   if (!statusEntry) throw new Error('Missing collector checkpoint');
   if (latestLedger > statusEntry.latest_ledger) {

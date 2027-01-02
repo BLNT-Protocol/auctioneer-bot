@@ -50,6 +50,9 @@ interface Head {
 }
 
 export interface SelectedHead extends Head {
+  // A leading observation can be provisional. Only dispatch a ledger that
+  // the trusted primary or at least two providers have reached.
+  dispatchLedger: number;
   // Only the primary can attest to event coverage. It can be behind the
   // observation head even when it has made progress since the last poll.
   primaryLedger: number | undefined;
@@ -58,6 +61,7 @@ export interface SelectedHead extends Head {
 // Allow ordinary differences in ingestion time without letting one provider
 // move the collector arbitrarily far ahead of its peers.
 const MAX_HEAD_LEAD = 8;
+const PRIMARY_LEDGER_MS = 3000;
 
 export class RpcSource {
   private readonly providers = [APP_CONFIG.rpcURL, ...(APP_CONFIG.fallbackRpcURLs ?? [])].map(
@@ -119,16 +123,20 @@ export class RpcSource {
       .filter((head): head is Head => head !== undefined)
       .sort((a, b) => b.ledger - a.ledger);
     const now = performance.now();
-    // Keep a slower peer as a witness while it can still corroborate the
-    // previous selection. Otherwise allow one ledger per elapsed second.
-    let reference = fresh[1]?.ledger;
-    if (this.reference && (reference === undefined || reference + MAX_HEAD_LEAD < this.highWater)) {
-      reference = this.reference.ledger + (now - this.reference.at) / 1000;
-    } else if (!this.reference && this.providers.length === 1) {
-      reference = fresh[0]?.ledger;
-    }
-    const ceiling = reference === undefined ? 0 : Math.floor(reference) + MAX_HEAD_LEAD;
+    // Only the trusted primary gets an elapsed-time allowance. A lone backup
+    // has a fixed lead over the last confirmed ledger, even after a long outage.
+    const witness = fresh[1]?.ledger;
+    const startingWithoutPeer =
+      !this.reference && this.providers.length > 1 && witness === undefined;
+    const expectedPrimary = this.reference
+      ? this.reference.ledger + (now - this.reference.at) / PRIMARY_LEDGER_MS
+      : this.providers.length === 1
+        ? (heads[0]?.ledger ?? 0)
+        : 0;
+    const primaryLimit = Math.max(witness ?? 0, Math.floor(expectedPrimary)) + MAX_HEAD_LEAD;
+    const backupLimit = Math.max(this.highWater, witness ?? 0) + MAX_HEAD_LEAD;
     const live = fresh.filter(({ index, ledger }) => {
+      const ceiling = index === 0 ? primaryLimit : backupLimit;
       if (ledger < this.highWater || ledger > ceiling) {
         logger.warn(
           `Ignoring RPC ${index} ledger ${ledger} outside ${this.highWater} to ${ceiling}`
@@ -139,11 +147,10 @@ export class RpcSource {
     });
     const ready = live.filter(({ index }) => this.providers[index].retryAfter <= Date.now());
     const [best] = ready.length ? ready : live;
-    if (!best || reference === undefined) {
-      const reason =
-        reference === undefined && this.providers.length > 1
-          ? 'No current RPC head can be verified. Startup with fallbacks requires two fresh providers'
-          : 'No current RPC head on the configured Stellar network';
+    if (!best || startingWithoutPeer) {
+      const reason = startingWithoutPeer
+        ? 'No current RPC head can be verified. Startup with fallbacks requires two fresh providers'
+        : 'No current RPC head on the configured Stellar network';
       if (!this.unavailable) void sendNotification(reason, NotificationLevel.HIGH);
       this.unavailable = true;
       throw new Error(reason);
@@ -155,10 +162,17 @@ export class RpcSource {
     }
     this.unavailable = false;
     this.lastIndex = best.index;
-    // Don't bank unused time after a long outage or replenish the margin
-    // just because a solo provider reported a higher sequence.
-    this.reference = { ledger: Math.min(best.ledger, reference), at: now };
-    this.highWater = best.ledger;
-    return { ...best, primaryLedger: heads[0]?.ledger };
+    // A provisional lead must never block a returning primary or quorum,
+    // or cause the bidder to skip a real ledger it has yet to process.
+    const primary = live.find(({ index }) => index === 0);
+    const confirmed = Math.max(primary?.ledger ?? 0, witness ?? 0);
+    if (confirmed >= this.highWater) {
+      this.highWater = Math.min(best.ledger, confirmed);
+      this.reference = {
+        ledger: Math.min(this.highWater, Math.max(witness ?? 0, expectedPrimary)),
+        at: now,
+      };
+    }
+    return { ...best, dispatchLedger: this.highWater, primaryLedger: heads[0]?.ledger };
   }
 }

@@ -33,7 +33,7 @@ it('alerts on a missed liquidation, preserves the event checkpoint and never dis
   const db = inMemoryAuctioneerDb();
   try {
     db.setStatusEntry({ name: 'collector', latest_ledger: 100 });
-    initializeCollector(db, { index: 1, ledger: 110, primaryLedger: 110 });
+    initializeCollector(db, { index: 1, ledger: 110, dispatchLedger: 110, primaryLedger: 110 });
     db.setAuctionEntry({
       pool_id: 'pool',
       user_id: 'borrower',
@@ -79,7 +79,13 @@ it('alerts on a missed liquidation, preserves the event checkpoint and never dis
       });
     jest.spyOn(rpc.Server.prototype, '_getEvents').mockImplementation(events);
     const poll = (primaryLedger = 110) =>
-      runCollector(worker, bidder, db, { index: 1, ledger: 110, primaryLedger }, handler);
+      runCollector(
+        worker,
+        bidder,
+        db,
+        { index: 1, ledger: 110, dispatchLedger: 110, primaryLedger },
+        handler
+      );
     await expect(poll()).rejects.toMatchObject({ code: -32600 });
     await expect(poll()).rejects.toThrow('history');
     await expect(poll()).rejects.toThrow('history');
@@ -122,11 +128,11 @@ it('alerts on a missed liquidation, preserves the event checkpoint and never dis
 it('requires a primary ledger to initialize an empty database and preserves the first range on restart', () => {
   const db = inMemoryAuctioneerDb();
   try {
-    const head = { index: 1, ledger: 301, primaryLedger: undefined };
+    const head = { index: 1, ledger: 301, dispatchLedger: 300, primaryLedger: undefined };
     expect(() => initializeCollector(db, head)).toThrow('Missing primary RPC startup ledger');
     expect(db.getStatusEntry('collector')).toBeUndefined();
     initializeCollector(db, { ...head, primaryLedger: 300 });
-    initializeCollector(db, { index: 0, ledger: 305, primaryLedger: 305 });
+    initializeCollector(db, { index: 0, ledger: 305, dispatchLedger: 305, primaryLedger: 305 });
     expect(db.getStatusEntry('collector')?.latest_ledger).toBe(299);
   } finally {
     db.close();
@@ -191,7 +197,7 @@ it('reads NewAuction from the primary when a leading backup reports no events an
       });
     const source = new RpcSource();
     const first = await source.select();
-    expect(first).toEqual({ index: 1, ledger: 201, primaryLedger: 200 });
+    expect(first).toEqual({ index: 1, ledger: 201, dispatchLedger: 200, primaryLedger: 200 });
     useRpc(first.index);
     initializeCollector(db, first);
     expect(db.getStatusEntry('collector')?.latest_ledger).toBe(199);
@@ -206,6 +212,7 @@ it('reads NewAuction from the primary when a leading backup reports no events an
 
     const offline = await source.select();
     await runCollector(worker, bidder, db, offline, handler);
+    expect(bidder.send).toHaveBeenCalledTimes(1);
     expect(db.getStatusEntry('collector')?.latest_ledger).toBe(200);
     expect(events).toHaveBeenCalledTimes(2);
     await runCollector(worker, bidder, db, await source.select(), handler);
@@ -220,7 +227,11 @@ it('reads NewAuction from the primary when a leading backup reports no events an
     ]);
     for (const server of events.mock.contexts)
       expect(server).toHaveProperty('serverURL.hostname', 'one.example');
-    expect(bidder.send).toHaveBeenCalledTimes(2);
+    expect(
+      jest
+        .mocked(bidder.send)
+        .mock.calls.map(([msg]) => JSON.parse((msg as { data: string }).data).ledger)
+    ).toEqual([200, 201, 202]);
   } finally {
     db.close();
   }

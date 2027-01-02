@@ -69,9 +69,9 @@ describe('RPC selection', () => {
     const { network, latest, source } = fixture();
     network.mockResolvedValueOnce({ passphrase: 'another network', protocolVersion: '30' });
     latest.mockResolvedValueOnce(head(102)).mockResolvedValueOnce(head(101));
-    expect(await source.select()).toMatchObject({ index: 1, ledger: 102 });
+    expect(await source.select()).toMatchObject({ index: 1, ledger: 102, dispatchLedger: 101 });
     expect(latest).toHaveBeenCalledTimes(2);
-    latest.mockResolvedValueOnce(head(103, 45)).mockResolvedValue(head(101));
+    latest.mockResolvedValueOnce(head(103, 45)).mockResolvedValue(head(100));
     await expect(source.select()).rejects.toThrow('No current RPC');
     latest.mockRejectedValue(new Error('private URL'));
     await expect(source.select()).rejects.toThrow('No current RPC');
@@ -141,7 +141,55 @@ describe('RPC selection', () => {
     await expect(solo(1008)).resolves.toMatchObject({ ledger: 1008 });
     await expect(solo(1016)).rejects.toThrow('No current RPC');
     jest.advanceTimersByTime(1000);
+    await expect(solo(1009)).rejects.toThrow('No current RPC');
+    jest.advanceTimersByTime(2000);
     await expect(solo(1009)).resolves.toMatchObject({ ledger: 1009 });
+  });
+
+  it('bounds cumulative backup drift and immediately accepts a returning primary below that observation', async () => {
+    jest.useFakeTimers();
+    const { latest, source } = fixture();
+    latest.mockResolvedValue(head(100));
+    await source.select();
+    const solo = (ledger: number) => {
+      latest.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce(head(ledger));
+      return source.select();
+    };
+    for (let ledger = 101; ledger <= 108; ledger++) {
+      jest.advanceTimersByTime(1000);
+      await expect(solo(ledger)).resolves.toMatchObject({ ledger, dispatchLedger: 100 });
+    }
+    jest.advanceTimersByTime(3_600_000);
+    await expect(solo(109)).rejects.toThrow('No current RPC');
+    latest.mockResolvedValueOnce(head(102)).mockRejectedValueOnce(new Error('offline'));
+    await expect(source.select()).resolves.toMatchObject({
+      index: 0,
+      ledger: 102,
+      dispatchLedger: 102,
+    });
+  });
+
+  it('accepts two matching backup heads below a provisional observation without regressing confirmed progress', async () => {
+    jest.replaceProperty(APP_CONFIG, 'fallbackRpcURLs', [
+      'https://two.example',
+      'https://three.example',
+    ]);
+    const { latest, source } = fixture();
+    latest.mockResolvedValue(head(100));
+    await source.select();
+    latest
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockResolvedValueOnce(head(108))
+      .mockRejectedValueOnce(new Error('offline'));
+    await expect(source.select()).resolves.toMatchObject({ ledger: 108, dispatchLedger: 100 });
+    latest.mockRejectedValueOnce(new Error('offline')).mockResolvedValue(head(102));
+    await expect(source.select()).resolves.toMatchObject({
+      ledger: 102,
+      dispatchLedger: 102,
+      primaryLedger: undefined,
+    });
+    latest.mockResolvedValue(head(101));
+    await expect(source.select()).rejects.toThrow('No current RPC');
   });
 
   it('does not use a lone provider to initialize a multi-provider collector', async () => {
@@ -168,10 +216,14 @@ describe('RPC selection', () => {
     jest.useFakeTimers();
     const { latest, source } = fixture();
     latest.mockResolvedValueOnce(head(100)).mockResolvedValueOnce(head(108));
-    await expect(source.select()).resolves.toMatchObject({ ledger: 108 });
+    await expect(source.select()).resolves.toMatchObject({ ledger: 108, dispatchLedger: 100 });
     jest.advanceTimersByTime(4000);
     latest.mockResolvedValueOnce(head(101)).mockResolvedValueOnce(head(112));
-    await expect(source.select()).rejects.toThrow('No current RPC');
+    await expect(source.select()).resolves.toMatchObject({
+      index: 0,
+      ledger: 101,
+      dispatchLedger: 101,
+    });
     latest.mockResolvedValueOnce(head(108)).mockRejectedValueOnce(new Error('offline'));
     await expect(source.select()).resolves.toMatchObject({ index: 0, ledger: 108 });
   });
@@ -182,6 +234,16 @@ describe('RPC selection', () => {
     latest.mockResolvedValueOnce(head(100)).mockResolvedValueOnce(head(101));
     await expect(source.select()).resolves.toMatchObject({ ledger: 100 });
     await expect(source.select()).resolves.toMatchObject({ ledger: 101 });
+  });
+
+  it('lets the primary catch up when a backup repeatedly reports the last confirmed head', async () => {
+    jest.useFakeTimers();
+    const { latest, source } = fixture();
+    latest.mockResolvedValue(head(100));
+    await source.select();
+    jest.advanceTimersByTime(60_000);
+    latest.mockResolvedValueOnce(head(115)).mockResolvedValueOnce(head(100));
+    await expect(source.select()).resolves.toMatchObject({ index: 0, dispatchLedger: 115 });
   });
 
   it('allows ordinary catch-up after downtime and a larger gap confirmed by another provider', async () => {
