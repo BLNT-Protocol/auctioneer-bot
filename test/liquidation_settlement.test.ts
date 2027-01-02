@@ -10,7 +10,7 @@ import { Keypair, Networks, scValToNative, xdr } from '@stellar/stellar-sdk';
 import {
   liquidationFeeBalance,
   liquidationOptions,
-  RequoteLiquidation,
+  RequoteAuction,
 } from '../src/liquidation_settlement';
 import { PoolConfig } from '../src/utils/config';
 import { SorobanHelper } from '../src/utils/soroban_helper';
@@ -207,10 +207,10 @@ describe('V3 liquidation settlement', () => {
     const { auction, helper, options, retry } = fixture();
     const data = auction.data;
     helper.loadAuction.mockResolvedValueOnce({ data: { ...data, bid: new Map([[USDC, 50n]]) } });
-    await expect(retry()).rejects.toBeInstanceOf(RequoteLiquidation);
+    await expect(retry()).rejects.toBeInstanceOf(RequoteAuction);
     helper.loadAuction.mockResolvedValueOnce({ data: { ...data, block: data.block + 1 } });
-    await expect(retry()).rejects.toBeInstanceOf(RequoteLiquidation);
+    await expect(retry()).rejects.toBeInstanceOf(RequoteAuction);
     expect(() => options.prepareAuthForLedger!([], 1399)).not.toThrow();
-    expect(() => options.prepareAuthForLedger!([], 1400)).toThrow(RequoteLiquidation);
+    expect(() => options.prepareAuthForLedger!([], 1400)).toThrow(RequoteAuction);
   });
 });

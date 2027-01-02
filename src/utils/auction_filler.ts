@@ -96,7 +96,11 @@ export async function loadAndValidateAuctionFiller(
   if (!id || !blnt || !xlm || !blntUsdc || !blntXlm) {
     throw new Error('Complete auction filler deployment configuration is required');
   }
-  const ownerResult = await sorobanHelper.simContractCall(id, 'get_owner', []);
+  const [ownerResult, blntUsdcTokens, blntXlmTokens] = await Promise.all([
+    sorobanHelper.simContractCall(id, 'get_owner', []),
+    sorobanHelper.loadCometTokens(blntUsdc),
+    sorobanHelper.loadCometTokens(blntXlm),
+  ]);
   if (!ownerResult) {
     throw new Error(`Unable to load auction filler owner from ${id}`);
   }
@@ -112,10 +116,6 @@ export async function loadAndValidateAuctionFiller(
     usdc: APP_CONFIG.usdcAddress,
     xlm,
   };
-  const [blntUsdcTokens, blntXlmTokens] = await Promise.all([
-    sorobanHelper.loadCometTokens(config.blnt_usdc),
-    sorobanHelper.loadCometTokens(config.blnt_xlm),
-  ]);
   if (
     blntUsdcTokens.length !== 2 ||
     !blntUsdcTokens.includes(config.blnt) ||

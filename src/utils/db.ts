@@ -1,6 +1,7 @@
-import type { AuctionData } from '@blnt-protocol/blnt-sdk';
+import type { AuctionData, AuctionType } from '@blnt-protocol/blnt-sdk';
+export { AuctionType } from '@blnt-protocol/blnt-sdk';
 import type { AuctionFill } from '../auction.js';
-import { FeeLimitError } from '../liquidation_fees.js';
+import { FeeLimitError } from '../auction_fees.js';
 import Database, { RunResult } from 'better-sqlite3';
 import { parse, stringify } from './json.js';
 import { logger } from './logger.js';
@@ -25,12 +26,6 @@ export interface UserEntry {
   liabilities: Map<string, bigint>;
   // The ledger this entry was last updated
   updated: number;
-}
-
-export enum AuctionType {
-  Liquidation = 0,
-  BadDebt = 1,
-  Interest = 2,
 }
 
 export interface AuctionEntry {
@@ -86,8 +81,10 @@ export interface FilledAuctionEntry {
   timestamp: number;
 }
 
-export interface PendingLiquidation {
+export interface PendingFill {
   hash: string;
+  // Only release a tracked helper claim for processing after confirmed inclusion.
+  claim?: PendingClaimEntry;
   reservedFee?: number;
   ledger: number;
   network: string;
@@ -101,7 +98,7 @@ export function auctionKey(entry: AuctionEntry): string {
 }
 
 export interface PendingClaimEntry {
-  // Stable identity for one pool auction. This is written before fill submission.
+  // Tracked claims include the signed fill hash so each receipt is independently recoverable.
   id: string;
   filler_address: string;
   pool_id: string;
@@ -549,7 +546,8 @@ export class AuctioneerDatabase {
     }
   }
 
-  liquidationSpent(entry: AuctionEntry, network: string): number {
+  // Keep the existing table names and type-qualified keys across upgrades.
+  auctionSpent(entry: AuctionEntry, network: string): number {
     const row = this.db
       .prepare('SELECT spent FROM liquidation_fees WHERE id = ?')
       .get(network + ':' + auctionKey(entry)) as { spent: number } | undefined;
@@ -557,16 +555,16 @@ export class AuctioneerDatabase {
   }
 
   // Serialize the comparison and debit across processes sharing the database.
-  reserveLiquidationFee(entry: AuctionEntry, network: string, expected: number, fee: number): void {
+  reserveAuctionFee(entry: AuctionEntry, network: string, expected: number, fee: number): void {
     this.db
       .transaction(() => {
         if (
           !Number.isSafeInteger(fee) ||
           fee < 100 ||
           !Number.isSafeInteger(expected + fee) ||
-          this.liquidationSpent(entry, network) !== expected
+          this.auctionSpent(entry, network) !== expected
         )
-          throw new FeeLimitError('Invalid or outdated liquidation fee reservation');
+          throw new FeeLimitError('Invalid or outdated auction fee reservation');
         this.db
           .prepare('INSERT OR REPLACE INTO liquidation_fees (id, spent) VALUES (?, ?)')
           .run(network + ':' + auctionKey(entry), expected + fee);
@@ -574,13 +572,12 @@ export class AuctioneerDatabase {
       .immediate();
   }
 
-  savePendingLiquidation(attempt: PendingLiquidation, expectedSpent?: number): void {
+  savePendingFill(attempt: PendingFill, expectedSpent?: number): void {
     this.db
       .transaction(() => {
         if (attempt.reservedFee !== undefined) {
-          if (expectedSpent === undefined)
-            throw new FeeLimitError('Missing liquidation fee budget');
-          this.reserveLiquidationFee(
+          if (expectedSpent === undefined) throw new FeeLimitError('Missing auction fee budget');
+          this.reserveAuctionFee(
             attempt.entry,
             attempt.network,
             expectedSpent,
@@ -595,21 +592,21 @@ export class AuctioneerDatabase {
       .immediate();
   }
 
-  getPendingLiquidation(entry: AuctionEntry): PendingLiquidation | undefined {
+  getPendingFill(entry: AuctionEntry): PendingFill | undefined {
     const row = this.db
       .prepare('SELECT payload FROM pending_liquidations WHERE id = ?')
       .get(auctionKey(entry)) as { payload: string } | undefined;
-    return row && parse<PendingLiquidation>(row.payload);
+    return row && parse<PendingFill>(row.payload);
   }
 
-  pendingLiquidationEntries(): AuctionEntry[] {
+  pendingFillEntries(): AuctionEntry[] {
     const rows = this.db.prepare('SELECT payload FROM pending_liquidations').all() as {
       payload: string;
     }[];
-    return rows.map((row) => parse<PendingLiquidation>(row.payload).entry);
+    return rows.map((row) => parse<PendingFill>(row.payload).entry);
   }
 
-  resolveLiquidation(
+  resolveFill(
     hash: string,
     charged: bigint | 'not-included' | undefined,
     fill?: FilledAuctionEntry
@@ -619,7 +616,7 @@ export class AuctioneerDatabase {
         .prepare('DELETE FROM pending_liquidations WHERE tx_hash = ? RETURNING payload')
         .get(hash) as { payload: string } | undefined;
       if (!row) return false;
-      const { reservedFee, network, entry } = parse<PendingLiquidation>(row.payload);
+      const { reservedFee, network, entry, claim } = parse<PendingFill>(row.payload);
       // An included failure also pays fees. Keep the full reservation on malformed
       // or missing fee data. Only a verified miss frees the entire reservation.
       if (reservedFee !== undefined) {
@@ -633,7 +630,10 @@ export class AuctioneerDatabase {
           .prepare('UPDATE liquidation_fees SET spent = spent - ? WHERE id = ?')
           .run(reservedFee - actual, network + ':' + auctionKey(entry));
       }
-      if (fill) this.setFilledAuctionEntry(fill);
+      if (fill) {
+        this.setFilledAuctionEntry(fill);
+        if (claim) this.setPendingClaimEntry(claim);
+      }
       return true;
     })();
   }

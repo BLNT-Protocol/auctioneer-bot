@@ -583,6 +583,27 @@ describe('BidderHandler', () => {
 
       expect(mockedBidderSubmitter.addSubmission).not.toHaveBeenCalled();
     });
+
+    it.each([AuctionType.Interest, AuctionType.ProtocolFee])(
+      'sends a due type %i directly to the signer for one fresh quote',
+      async (type) => {
+        APP_CONFIG.auctionFillerAddress = 'filler';
+        db.deleteAuctionEntry(
+          interestEntry.pool_id,
+          interestEntry.user_id,
+          interestEntry.auction_type
+        );
+        const due = { ...interestEntry, auction_type: type, fill_block: ledger + 1 };
+        db.setAuctionEntry(due);
+        await bidderHandler.processEvent({ type: EventType.LEDGER, ledger } as LedgerEvent);
+        expect(mockedCalcAuctionFill).not.toHaveBeenCalled();
+        expect(mockedSorobanHelper.loadAuction).not.toHaveBeenCalled();
+        expect(mockedBidderSubmitter.addSubmission).toHaveBeenCalledWith(
+          { type: BidderSubmissionType.BID, auctionEntry: due },
+          10
+        );
+      }
+    );
   });
 
   it('should skip an auction if processing throws on ledger event', async () => {

@@ -45,7 +45,7 @@ export interface PoolConfig {
   supportedLot: string[];
 }
 
-export interface LiquidationFees {
+export interface AuctionFees {
   profitBps: number;
   slippageBps?: number;
   unwindFeeReserve?: number;
@@ -60,7 +60,8 @@ export interface AppConfig {
   rpcURL: string;
   fallbackRpcURLs?: string[];
   maxTransactionFee: number;
-  liquidationFees?: LiquidationFees;
+  liquidationFees?: AuctionFees;
+  atomicFees?: AuctionFees;
   networkPassphrase: string;
   backstopAddress: string;
   usdcAddress: string;
@@ -109,7 +110,7 @@ function validRpcURL(value: unknown): boolean {
   return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.hash;
 }
 
-function validLiquidationFees(fees: LiquidationFees, globalCap: number): boolean {
+function validAuctionFees(fees: AuctionFees, globalCap: number): boolean {
   return (
     !!fees &&
     Number.isSafeInteger(fees.profitBps) &&
@@ -184,10 +185,16 @@ export function validateAppConfig(config: any): boolean {
     (config.discordWebhook !== undefined && typeof config.discordWebhook !== 'string') ||
     (config.maxTransactionFee !== undefined && !validFee(config.maxTransactionFee, 100)) ||
     (config.liquidationFees !== undefined &&
-      !validLiquidationFees(
+      !validAuctionFees(
         config.liquidationFees,
         config.maxTransactionFee ?? DEFAULT_MAX_TRANSACTION_FEE
       )) ||
+    (config.atomicFees !== undefined &&
+      (!hasCompleteAuctionFillerConfig ||
+        !validAuctionFees(
+          config.atomicFees,
+          config.maxTransactionFee ?? DEFAULT_MAX_TRANSACTION_FEE
+        ))) ||
     (config.highBaseFee !== undefined && !validFee(config.highBaseFee, 0)) ||
     (config.baseFee !== undefined && !validFee(config.baseFee, 0))
   ) {

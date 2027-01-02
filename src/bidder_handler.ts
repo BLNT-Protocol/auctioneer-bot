@@ -10,7 +10,7 @@ import {
 import { AppEvent, EventType } from './events.js';
 import { APP_CONFIG } from './utils/config.js';
 import { AuctioneerDatabase, AuctionType } from './utils/db.js';
-import { auctionTypeName } from './utils/auction_type.js';
+import { auctionTypeName, isHelperAuction } from './utils/auction_type.js';
 import { stringify } from './utils/json.js';
 import { logger } from './utils/logger.js';
 import { getNotificationLevelForAuction, sendNotification } from './utils/notifier.js';
@@ -34,7 +34,7 @@ export class BidderHandler {
       case EventType.LEDGER:
         try {
           const nextLedger = appEvent.ledger + 1;
-          this.submissionQueue.recoverPendingLiquidations();
+          this.submissionQueue.recoverPendingFills();
           const auctions = this.db.getAllAuctionEntries();
           // Check queued and deferred jobs too. Monitoring never delays a bid.
           this.monitor.observe(auctions, appEvent.ledger, SorobanHelper.forObservation());
@@ -80,7 +80,17 @@ export class BidderHandler {
               }
 
               const ledgersToFill = auctionEntry.fill_block - nextLedger;
-              if (auctionEntry.fill_block === 0 || ledgersToFill <= 5 || ledgersToFill % 10 === 0) {
+              // A due helper fill is always repriced in the signer queue.
+              // Avoid a second round of get_auction, oracle and Comet simulations.
+              const dueAtomic =
+                APP_CONFIG.auctionFillerAddress &&
+                isHelperAuction(auctionEntry.auction_type) &&
+                auctionEntry.fill_block > 0 &&
+                ledgersToFill <= 0;
+              if (
+                !dueAtomic &&
+                (auctionEntry.fill_block === 0 || ledgersToFill <= 5 || ledgersToFill % 10 === 0)
+              ) {
                 // recalculate the auction
                 const auction = await pricing.loadAuction(
                   auctionEntry.pool_id,

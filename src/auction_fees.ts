@@ -1,8 +1,15 @@
-import type { Auction, Pool, PoolOracle } from '@blnt-protocol/blnt-sdk';
+import {
+  AuctionType,
+  FixedMath,
+  type Auction,
+  type Pool,
+  type PoolOracle,
+} from '@blnt-protocol/blnt-sdk';
 import { Asset } from '@stellar/stellar-sdk';
 import type { AuctionFill } from './auction.js';
-import type { LiquidationFees } from './utils/config.js';
+import type { AuctionFees } from './utils/config.js';
 import type { AuctioneerDatabase } from './utils/db.js';
+import { isHelperAuction } from './utils/auction_type.js';
 
 export interface FeeBudget {
   inclusion: number;
@@ -31,17 +38,23 @@ export function inclusionBid(budget: FeeBudget, resource: number): number {
   return bid;
 }
 
-export function liquidationBudget(
-  policy: LiquidationFees,
+export function auctionBudget(
+  policy: AuctionFees,
   fill: Omit<AuctionFill, 'requests'>,
   auction: Auction,
   pool: Pool,
   oracle: PoolOracle,
   db: AuctioneerDatabase,
   passphrase: string,
-  spent: number
+  spent: number,
+  input?: { usdc: string; maxUsdcIn: bigint }
 ) {
+  const atomic = isHelperAuction(auction.type);
+  const maxUsdcIn = input?.maxUsdcIn;
   if (
+    (!atomic && auction.type !== AuctionType.Liquidation) ||
+    atomic !== (maxUsdcIn !== undefined) ||
+    (maxUsdcIn !== undefined && (maxUsdcIn < 0n || maxUsdcIn > BigInt(Number.MAX_SAFE_INTEGER))) ||
     !Number.isFinite(fill.lotValue) ||
     !Number.isFinite(fill.bidValue) ||
     fill.bidValue < 0 ||
@@ -51,7 +64,7 @@ export function liquidationBudget(
     !Number.isSafeInteger(fill.block) ||
     fill.block < auction.data.block
   )
-    throw new FeeLimitError('Invalid planned liquidation fill');
+    throw new FeeLimitError('Invalid planned auction fill');
   const now = Math.floor(Date.now() / 1000);
   // A collector update must not give the same asset two prices within a quote.
   const prices = new Map<string, number>();
@@ -82,9 +95,11 @@ export function liquidationBudget(
     let total = 0;
     for (const [asset, amount] of scaled.data[side]) {
       const reserve = pool.reserves.get(asset);
-      if (!reserve || amount < 0n) throw new FeeLimitError('Invalid liquidation reserve');
-      const units =
-        side === 'lot'
+      if (!reserve || amount < 0n) throw new FeeLimitError('Invalid auction reserve');
+      // Atomic lots contain the underlying reserve assets, not bTokens.
+      const units = atomic
+        ? FixedMath.toFloat(amount, reserve.config.decimals)
+        : side === 'lot'
           ? reserve.toAssetFromBTokenFloat(amount)
           : reserve.toAssetFromDTokenFloat(amount);
       total += units * price(asset);
@@ -93,7 +108,12 @@ export function liquidationBudget(
   };
   const xlm = price(Asset.native().contractId(passphrase));
   const lot = Math.floor((Math.min(fill.lotValue, sideValue('lot')) / xlm) * 1e7);
-  const bid = Math.ceil((Math.max(fill.bidValue, sideValue('bid')) / xlm) * 1e7);
+  // The helper's actual USDC input bound includes swap and mint slippage.
+  // Its bid asset may be BLNT or a Comet LP, neither of which needs a reserve.
+  const cost = input
+    ? Math.max(fill.bidValue, Number(input.maxUsdcIn) / 1e7) * Math.max(1, price(input.usdc))
+    : Math.max(fill.bidValue, sideValue('bid'));
+  const bid = Math.ceil((cost / xlm) * 1e7);
   if (
     !Number.isSafeInteger(lot) ||
     !Number.isSafeInteger(bid) ||
@@ -102,7 +122,7 @@ export function liquidationBudget(
     !Number.isSafeInteger(spent) ||
     spent < 0
   )
-    throw new FeeLimitError('Invalid or unprofitable liquidation quote');
+    throw new FeeLimitError('Invalid or unprofitable auction quote');
 
   const slippage = Number((BigInt(lot) * BigInt(policy.slippageBps ?? 100) + 9999n) / 10000n);
   const available = lot - bid - slippage - (policy.unwindFeeReserve ?? 1_000_000) - spent;

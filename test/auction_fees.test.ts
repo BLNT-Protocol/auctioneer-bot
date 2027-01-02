@@ -1,10 +1,10 @@
 import { Auction, AuctionType, Pool, PoolOracle } from '@blnt-protocol/blnt-sdk';
 import { Networks } from '@stellar/stellar-sdk';
-import { FeeLimitError, inclusionBid, liquidationBudget } from '../src/liquidation_fees';
+import { FeeLimitError, inclusionBid, auctionBudget } from '../src/auction_fees';
 import { AuctioneerDatabase } from '../src/utils/db';
 import { inMemoryAuctioneerDb, USDC, XLM } from './helpers/mocks';
 
-describe('liquidation inclusion fee', () => {
+describe('auction inclusion fee', () => {
   let db: AuctioneerDatabase;
   beforeEach(() => {
     db = inMemoryAuctioneerDb();
@@ -37,7 +37,7 @@ describe('liquidation inclusion fee', () => {
     990
   );
   const quote = (planned = fill, spent = 0) =>
-    liquidationBudget(policy, planned, auction, pool, oracle, db, Networks.PUBLIC, spent);
+    auctionBudget(policy, planned, auction, pool, oracle, db, Networks.PUBLIC, spent);
 
   it('offers the smaller of net profit share, inclusion cap, transaction and auction headroom', () => {
     const full = quote();
@@ -51,7 +51,7 @@ describe('liquidation inclusion fee', () => {
 
   it('deducts prior losses, unwind, slippage and simulated resources before rounding the share down', () => {
     const half = { ...fill, percent: 50, lotValue: 110, bidValue: 50 };
-    const budget = liquidationBudget(
+    const budget = auctionBudget(
       { ...policy, unwindFeeReserve: 2_000_000, slippageBps: 50 },
       half,
       auction,
@@ -75,6 +75,40 @@ describe('liquidation inclusion fee', () => {
     expect(inclusionBid(partial, 0)).toBeLessThan(3_450_000_001);
   });
 
+  it.each([AuctionType.Interest, AuctionType.ProtocolFee])(
+    'prices the raw reserve lot and worst USDC spend for type %i',
+    (type) => {
+      const atomic = new Auction('backstop', type, {
+        block: 800,
+        bid: new Map([['non-reserve', 12345n]]),
+        lot: new Map([[USDC, 220_000001n]]),
+      });
+      const reserves = {
+        reserves: new Map([[USDC, { config: { decimals: 6 } }]]),
+      } as unknown as Pool;
+      const planned = { ...fill, percent: 50, bidValue: 50 };
+      const budget = (cap?: bigint) =>
+        auctionBudget(
+          policy,
+          planned,
+          atomic,
+          reserves,
+          oracle,
+          db,
+          Networks.PUBLIC,
+          10_000_000,
+          cap === undefined ? undefined : { usdc: USDC, maxUsdcIn: cap }
+        );
+      // 110 USDC after rounding the half lot down, less 60 USDC input,
+      // 1.1 USDC slippage, 0.1 XLM for the claim and 1 XLM already charged.
+      expect(budget(60_0000000n).profit.available).toBe(1_945_000_000);
+      expect(inclusionBid(budget(60_0000000n), 200000)).toBe(1_653_080_000);
+      expect(budget(40_0000000n).profit.available).toBe(2_345_000_000);
+      for (const invalid of [undefined, -1n, 110_0000000n, 2n ** 54n])
+        expect(() => budget(invalid)).toThrow(FeeLimitError);
+    }
+  );
+
   it.each([0, 99, 100, 101, NaN, Infinity])(
     'rejects an invalid or uneconomic lot quote of %s',
     (lotValue) => {
@@ -84,7 +118,7 @@ describe('liquidation inclusion fee', () => {
 
   it('never falls back to a fixed bid on a missing, stale, future or nonpositive price', () => {
     expect(() =>
-      liquidationBudget(policy, fill, auction, pool, oracle, db, Networks.TESTNET, 0)
+      auctionBudget(policy, fill, auction, pool, oracle, db, Networks.TESTNET, 0)
     ).toThrow(FeeLimitError);
     for (const asset_id of [USDC, XLM]) {
       for (const [price, timestamp] of [

@@ -1,5 +1,5 @@
 import type { AuctionData } from '@blnt-protocol/blnt-sdk';
-import { liquidationState, ZERO_BID_AGE, STALE_LIQUIDATION_AGE } from './liquidation_settlement.js';
+import { auctionState, ZERO_BID_AGE, STALE_LIQUIDATION_AGE } from './liquidation_settlement.js';
 import { auctionKey, AuctionEntry, AuctionType } from './utils/db.js';
 import { logger } from './utils/logger.js';
 import { NotificationLevel, sendNotification } from './utils/notifier.js';
@@ -76,7 +76,7 @@ export class LiquidationMonitor {
     const auction = await helper.loadAuction(entry.pool_id, entry.user_id, entry.auction_type);
     if (this.active.get(key) !== state || auction?.data.block !== entry.start_block) return;
     const data = auction.data;
-    if (!state.data || liquidationState(state.data, data) !== 'unchanged') {
+    if (!state.data || auctionState(state.data, data) !== 'unchanged') {
       state.lastChange = ledger;
       state.stalled = false;
     }

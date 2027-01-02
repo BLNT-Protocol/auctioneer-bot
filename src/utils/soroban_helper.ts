@@ -1,6 +1,7 @@
 import {
   Auction,
   AuctionData,
+  AuctionType,
   ContractErrorType,
   Network,
   parseError,
@@ -26,8 +27,8 @@ import {
   xdr,
 } from '@stellar/stellar-sdk';
 import { Buffer } from 'node:buffer';
-import { FeeBudget, FeeLimitError, inclusionBid } from '../liquidation_fees.js';
-import { MissedLedger, RequoteLiquidation } from '../liquidation_settlement.js';
+import { FeeBudget, FeeLimitError, inclusionBid } from '../auction_fees.js';
+import { MissedLedger, RequoteAuction } from '../liquidation_settlement.js';
 import { APP_CONFIG } from './config.js';
 import { bindTransactionToNextLedger, PrepareAuthForLedger } from './ledger_auth.js';
 import { logger } from './logger.js';
@@ -225,60 +226,55 @@ export class SorobanHelper {
     auctionType: number,
     simulationLedger?: number
   ): Promise<Auction | undefined> {
+    return (await this.loadAuctionSnapshot(poolId, userId, auctionType, simulationLedger)).auction;
+  }
+
+  /** Return the auction and the primary ledger that supplied it in a single read. */
+  async loadAuctionSnapshot(
+    poolId: string,
+    userId: string,
+    auctionType: number,
+    simulationLedger?: number
+  ): Promise<{ ledger: number; auction?: Auction }> {
+    const checkLedger = (ledger: number) => {
+      if (!Number.isSafeInteger(ledger) || ledger <= 0 || ledger >= 0xffffffff)
+        throw new Error('Invalid auction ledger');
+      if (simulationLedger !== undefined && ledger !== simulationLedger) throw new RequoteAuction();
+    };
     try {
-      // backstop auctions (bad debt and interest) are stored under a private key, so they
-      // can only be read via `get_auction`
-      if (auctionType !== 0) {
-        return await this.simAuction(poolId, userId, auctionType);
+      // Protocol-fee auctions use the same public Auction key as liquidations.
+      // A missing type-3 key traps in get_auction instead of returning BadRequest.
+      if (auctionType === AuctionType.Liquidation || auctionType === AuctionType.ProtocolFee) {
+        const key = AuctionData.ledgerKey(poolId, { auct_type: auctionType, user: userId });
+        const { latestLedger: ledger, entries } = await readLedgerEntries(this.network, key);
+        checkLedger(ledger);
+        if (entries.length === 0) return { ledger };
+        const data = AuctionData.fromLedgerEntryData(entries[0].val);
+        return { ledger, auction: new Auction(userId, auctionType, data) };
       }
-      const ledgerKey = AuctionData.ledgerKey(poolId, {
-        auct_type: auctionType,
-        user: userId,
-      });
-      const ledgerData = await readLedgerEntries(this.network, ledgerKey);
-      if (simulationLedger !== undefined && ledgerData.latestLedger !== simulationLedger)
-        throw new RequoteLiquidation();
-      if (ledgerData.entries.length === 0) {
-        return undefined;
+
+      // Interest and bad-debt auctions are stored under private tier keys.
+      const result = await this.simCall(poolId, 'get_auction', [
+        nativeToScVal(auctionType, { type: 'u32' }),
+        nativeToScVal(userId, { type: 'address' }),
+      ]);
+      const ledger = result.latestLedger;
+      checkLedger(ledger);
+      if (rpc.Api.isSimulationSuccess(result) && result.result?.retval) {
+        const data = PoolContract.parsers.getAuction(result.result.retval.toXDR('base64'));
+        return { ledger, auction: new Auction(userId, auctionType, data) };
       }
-      let auctionData = PoolContract.parsers.getAuction(
-        xdr
-          .expectUnionVariant(ledgerData.entries[0].val, 'contractData')
-          .contractData.val.toXDR('base64')
-      );
-      return new Auction(userId, auctionType, auctionData);
+      if (rpc.Api.isSimulationError(result)) {
+        const error = parseError(result);
+        if (error.type === ContractErrorType.PoolBadRequest) return { ledger };
+        throw error;
+      }
+      throw new Error('Unknown simulation result for get_auction');
     } catch (e) {
-      if (e instanceof RequoteLiquidation) throw e;
+      if (e instanceof RequoteAuction) throw e;
       logger.error(`Error loading auction for user: ${userId} in pool: ${poolId} Error: ${e}`);
       throw e;
     }
-  }
-
-  /**
-   * Load an auction via `get_auction`
-   * @returns The auction, or undefined if no auction exists
-   */
-  async simAuction(
-    poolId: string,
-    userId: string,
-    auctionType: number
-  ): Promise<Auction | undefined> {
-    const result = await this.simCall(poolId, 'get_auction', [
-      nativeToScVal(auctionType, { type: 'u32' }),
-      nativeToScVal(userId, { type: 'address' }),
-    ]);
-    if (rpc.Api.isSimulationSuccess(result) && result.result?.retval) {
-      const auctionData = PoolContract.parsers.getAuction(result.result.retval.toXDR('base64'));
-      return new Auction(userId, auctionType, auctionData);
-    } else if (rpc.Api.isSimulationError(result)) {
-      // the pool returns a bad request error if the auction does not exist
-      const error = parseError(result);
-      if (error.type === ContractErrorType.PoolBadRequest) {
-        return undefined;
-      }
-      throw error;
-    }
-    throw new Error(`Unknown simulation result for get_auction`);
   }
 
   /**
@@ -704,7 +700,7 @@ export class SorobanHelper {
           bounds.minLedger !== simResult.latestLedger + 1 ||
           bounds.maxLedger !== bounds.minLedger + 1
         ) {
-          throw new Error('Expected single-ledger liquidation bounds');
+          throw new Error('Expected single-ledger fill bounds');
         }
         options.beforeSend(
           Buffer.from(assembledTx.hash()).toString('hex'),
@@ -781,7 +777,7 @@ export class SorobanHelper {
     if (tracked && txResponse.hash !== hash)
       throw new Error('RPC returned a different transaction hash');
     if (txResponse.status !== 'PENDING' && !(tracked && txResponse.status === 'DUPLICATE')) {
-      if (tracked) logger.warn(`Liquidation submission status ${txResponse.status}: ${hash}`);
+      if (tracked) logger.warn(`Fill submission status ${txResponse.status}: ${hash}`);
       const error = parseError(txResponse);
       logger.error(
         `Transaction failed to send: Tx Hash: ${txResponse.hash} Error Result XDR: ${txResponse.errorResult?.toXDR('base64')} Parsed Error: ${ContractErrorType[error.type]}`
