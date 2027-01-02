@@ -40,6 +40,7 @@ jest.mock('../src/auction');
 jest.mock('../src/utils/notifier');
 jest.mock('../src/filler', () => ({
   ...jest.requireActual('../src/filler'),
+  canFillerBid: jest.fn(),
   getFillerAvailableBalances: jest.fn(),
   managePositions: jest.fn(),
 }));

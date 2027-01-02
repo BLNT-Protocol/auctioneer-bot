@@ -165,11 +165,11 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
    * @param auctionEntry - The auction entry to check
    */
   containsPrepare(auctionEntry: AuctionEntry): boolean {
-    const key = this.auctionKey(auctionEntry);
+    const key = auctionKey(auctionEntry);
     return this.submissions.some(
       ({ submission }) =>
         submission.type === BidderSubmissionType.PREPARE &&
-        this.auctionKey(submission.auctionEntry) === key
+        auctionKey(submission.auctionEntry) === key
     );
   }
 

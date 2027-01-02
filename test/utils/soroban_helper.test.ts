@@ -91,7 +91,7 @@ describe('SorobanHelper loadAllowance', () => {
 
   const load = () => {
     const helper = Object.create(SorobanHelper.prototype) as SorobanHelper;
-    helper.network = { rpc: 'http://localhost', passphrase: 'test', opts: { allowHttp: true } };
+    (helper as any).network = { rpc: 'http://localhost', passphrase: 'test', opts: { allowHttp: true } };
     return helper.loadAllowance(TOKEN_IN, FILLER, BACKSTOP);
   };
 
