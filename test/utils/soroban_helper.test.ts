@@ -303,6 +303,30 @@ describe('SorobanHelper simulation retry', () => {
     expect(send.mock.calls[0][0].fee).toBe('26701');
   });
 
+  it('can exceed the fee-bumped rate from ledger 66308171 only with explicit headroom', async () => {
+    const { helper, op, key, simulate, send } = fixture();
+    // The fee bump and its inner operation share the inclusion bid.
+    const rate = (6_900_116_850 - 116_850) / 2;
+    const inclusion = rate + 1;
+    const resource = 120_000;
+    const feeBudget = {
+      inclusion,
+      minInclusionFee: inclusion,
+      maxInclusionFee: inclusion,
+      remaining: inclusion + resource,
+    };
+    simulate.mockReset().mockResolvedValue(simulated(resource));
+    const options = { feeBudget, beforeSend: jest.fn(), prepareAuthForLedger: jest.fn() };
+    await expect(helper.submitTransaction(op, key, options)).rejects.toBeInstanceOf(FeeLimitError);
+    expect(send).not.toHaveBeenCalled();
+    jest.replaceProperty(APP_CONFIG, 'maxTransactionFee', feeBudget.remaining);
+    await expect(helper.submitTransaction(op, key, options)).rejects.toThrow('mock send');
+    const signed = send.mock.calls[0][0] as Transaction;
+    expect(signed.signatures).toHaveLength(1);
+    expect(signed.ledgerBounds).toEqual({ minLedger: 126, maxLedger: 127 });
+    expect(Number(signed.fee) - resource).toBe(3_450_000_001);
+  });
+
   it('preserves the minimum after revised simulation and refuses to sign an underbid', async () => {
     const { helper, op, key, retrySimulation, simulate, send } = fixture();
     const sign = jest.spyOn(key, 'sign');
