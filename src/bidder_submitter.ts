@@ -394,8 +394,8 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
       }
       if (this.isDeferred(entry, ledger)) return true;
       const nextLedger = ledger + 1;
-      // A backup can see creation before the primary. Wait for the primary to
-      // cover that ledger before treating a missing auction as deleted.
+      // Wait for the primary to cover creation before treating a missing
+      // auction as deleted, including after a primary restart.
       if (entry.start_block > nextLedger) return true;
 
       const auction = await sorobanHelper.loadAuction(

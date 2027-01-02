@@ -86,6 +86,15 @@ export class BidderHandler {
                   auctionEntry.auction_type
                 );
                 if (auction === undefined) {
+                  // A backup's empty read cannot remove an auction discovered
+                  // on the primary. The submitter rechecks the tracked instance.
+                  if (this.sorobanHelper.network.rpc !== APP_CONFIG.rpcURL) {
+                    this.submissionQueue.addSubmission(
+                      { type: BidderSubmissionType.BID, auctionEntry },
+                      0
+                    );
+                    continue;
+                  }
                   logger.info(
                     `Auction not found. Assuming auction was deleted or filled. Deleting auction: ${stringify(auctionEntry)}`
                   );

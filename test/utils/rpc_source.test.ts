@@ -1,6 +1,8 @@
 import { ContractErrorType, type Pool } from '@blnt-protocol/blnt-sdk';
 import { Keypair, rpc } from '@stellar/stellar-sdk';
+import { BidderHandler } from '../../src/bidder_handler';
 import { BidderSubmissionType, BidderSubmitter } from '../../src/bidder_submitter';
+import { EventType } from '../../src/events';
 import { inMemoryAuctioneerDb } from '../helpers/mocks';
 import { APP_CONFIG } from '../../src/utils/config';
 import { AuctionType } from '../../src/utils/db';
@@ -13,6 +15,7 @@ jest.mock('../../src/utils/config.js', () => ({
   APP_CONFIG: {
     rpcURL: 'https://one.example',
     fallbackRpcURLs: ['https://two.example'],
+    pools: [],
     networkPassphrase: 'network',
   },
 }));
@@ -76,15 +79,15 @@ describe('RPC selection', () => {
     expect(JSON.stringify(jest.mocked(logger.warn).mock.calls)).not.toContain('private URL');
   });
 
-  it('switches on transport and event range failures', async () => {
+  it('switches on transport and bidder failures without substituting a backup for the primary head', async () => {
     const { latest, source } = fixture();
     latest.mockResolvedValue(head(102));
     expect((await source.select()).index).toBe(0);
     latest.mockRejectedValueOnce(new Error('timeout')).mockResolvedValue(head(103));
-    expect((await source.select()).index).toBe(1);
+    expect(await source.select()).toMatchObject({ index: 1, primaryLedger: undefined });
     expect((await source.select()).index).toBe(0);
     source.temporarilyAvoid(0);
-    expect((await source.select()).index).toBe(1);
+    expect(await source.select()).toMatchObject({ index: 1, primaryLedger: 103 });
   });
 
   it.each([0, 1])(
@@ -228,7 +231,7 @@ describe('RPC selection', () => {
       );
     });
 
-    it('rechecks a queued auction on the primary when a backup is one ledger ahead', async () => {
+    it('rechecks an empty backup lookup on the primary before deleting a tracked auction', async () => {
       const { latest, source } = fixture();
       latest
         .mockResolvedValueOnce(head(100))
@@ -244,6 +247,9 @@ describe('RPC selection', () => {
         .mockRejectedValue(new Error('unexpected simulation'));
       const db = inMemoryAuctioneerDb();
       try {
+        jest.replaceProperty(APP_CONFIG, 'pools', [
+          { poolAddress: pool } as (typeof APP_CONFIG.pools)[number],
+        ]);
         const auctionEntry = {
           pool_id: pool,
           user_id: user,
@@ -254,9 +260,15 @@ describe('RPC selection', () => {
           filler: Keypair.random().publicKey(),
         };
         db.setAuctionEntry(auctionEntry);
-        await new BidderSubmitter(db).submit({ type: BidderSubmissionType.BID, auctionEntry });
-        expect(entries).toHaveBeenCalledTimes(1);
-        expect(entries.mock.contexts[0]).toHaveProperty('serverURL.origin', APP_CONFIG.rpcURL);
+        const submitter = new BidderSubmitter(db);
+        const queue = jest.spyOn(submitter, 'addSubmission').mockImplementation(() => {});
+        const handler = new BidderHandler(db, submitter, SorobanHelper.forObservation());
+        await handler.processEvent({ type: EventType.LEDGER, timestamp: Date.now(), ledger: 101 });
+        expect(db.getAuctionEntry(pool, user, AuctionType.Liquidation)).toEqual(auctionEntry);
+        expect(queue).toHaveBeenCalledWith({ type: BidderSubmissionType.BID, auctionEntry }, 0);
+        expect(entries.mock.contexts[0]).toHaveProperty('serverURL.origin', 'https://two.example');
+        await submitter.submit(queue.mock.calls[0][0]);
+        expect(entries.mock.contexts.at(-1)).toHaveProperty('serverURL.origin', APP_CONFIG.rpcURL);
         expect(db.getAuctionEntry(pool, user, AuctionType.Liquidation)).toBeUndefined();
         expect(simulate).not.toHaveBeenCalled();
       } finally {

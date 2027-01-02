@@ -1,5 +1,5 @@
 import { fork } from 'child_process';
-import { runCollector } from './collector.js';
+import { initializeCollector, runCollector } from './collector.js';
 import { EventType, OracleScanEvent, PriceUpdateEvent, UserRefreshEvent } from './events.js';
 import { PoolEventHandler } from './pool_event_handler.js';
 import { AuctioneerDatabase } from './utils/db.js';
@@ -11,11 +11,14 @@ import { validateBot } from './validation.js';
 
 async function main() {
   const source = new RpcSource();
-  let { index } = await source.select();
+  const startup = await source.select();
+  let { index } = startup;
   useRpc(index);
   const primary = new SorobanHelper();
   await primary.verifySigningNetwork();
   await validateBot(primary);
+  const db = AuctioneerDatabase.connect();
+  initializeCollector(db, startup);
 
   // spawn child processes
   const worker = fork('./lib/worker.js', [], { env: { ...process.env, PROCESS_NAME: 'worker' } });
@@ -23,7 +26,6 @@ async function main() {
   let shutdownExpected = false;
   let collectorInterval: NodeJS.Timeout | null = null;
 
-  const db = AuctioneerDatabase.connect();
   function publishRpc(selected: number) {
     index = selected;
     useRpc(index);
@@ -118,13 +120,8 @@ async function main() {
     try {
       const head = await source.select();
       if (head.index !== index) publishRpc(head.index);
-      const poolEventHandler = new PoolEventHandler(db, SorobanHelper.forObservation(), worker);
-      try {
-        await runCollector(worker, bidder, db, head.server, poolEventHandler, head.ledger);
-      } catch (error) {
-        source.temporarilyAvoid(index);
-        throw error;
-      }
+      const poolEventHandler = new PoolEventHandler(db, new SorobanHelper(), worker);
+      await runCollector(worker, bidder, db, head, poolEventHandler);
     } catch (e: any) {
       logger.error(`Error in collector`, e);
     }

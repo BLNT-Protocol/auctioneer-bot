@@ -47,7 +47,12 @@ export function readLedgerEntries(network: Network, ...keys: xdr.LedgerKey[]) {
 interface Head {
   index: number;
   ledger: number;
-  server: rpc.Server;
+}
+
+export interface SelectedHead extends Head {
+  // Only the primary can attest to event coverage. It can be behind the
+  // observation head even when it has made progress since the last poll.
+  primaryLedger: number | undefined;
 }
 
 // Allow ordinary differences in ingestion time without letting one provider
@@ -59,7 +64,6 @@ export class RpcSource {
     (url, index) => ({
       index,
       probe: new rpc.Server(url, { ...rpcOptions, timeout: 1500 }),
-      server: new rpc.Server(url, rpcOptions),
       verified: false,
       retryAfter: 0,
     })
@@ -69,15 +73,15 @@ export class RpcSource {
   private lastIndex = 0;
   private unavailable = false;
 
-  // An endpoint can report a current head but fail to serve the event range.
+  // An endpoint can report a current head but fail bidder reads.
   temporarilyAvoid(index: number): void {
     if (this.providers.length > 1) this.providers[index].retryAfter = Date.now() + 10000;
   }
 
-  async select(): Promise<Head> {
+  async select(): Promise<SelectedHead> {
     const heads = await Promise.all(
       this.providers.map(async (provider): Promise<Head | undefined> => {
-        const { index, probe, server } = provider;
+        const { index, probe } = provider;
         try {
           if (!provider.verified) {
             if ((await probe.getNetwork()).passphrase !== APP_CONFIG.networkPassphrase) {
@@ -100,7 +104,7 @@ export class RpcSource {
             );
             return;
           }
-          return { index, ledger: sequence, server };
+          return { index, ledger: sequence };
         } catch {
           // Errors may contain a provider URL with an API key.
           logger.warn(`RPC probe failed for provider ${index}`);
@@ -155,6 +159,6 @@ export class RpcSource {
     // just because a solo provider reported a higher sequence.
     this.reference = { ledger: Math.min(best.ledger, reference), at: now };
     this.highWater = best.ledger;
-    return best;
+    return { ...best, primaryLedger: heads[0]?.ledger };
   }
 }
