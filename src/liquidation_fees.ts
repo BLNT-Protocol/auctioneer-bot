@@ -6,6 +6,8 @@ import type { AuctioneerDatabase } from './utils/db.js';
 export interface FeeBudget {
   inclusion: number;
   remaining: number;
+  minInclusionFee?: number;
+  maxInclusionFee?: number;
 }
 
 export class FeeLimitError extends Error {}
@@ -46,7 +48,12 @@ export function liquidationBudget(
       ? Math.floor((profit / xlm) * policy.profitBps * 1000)
       : 0;
   return {
-    inclusion: Math.min(policy.maxInclusionFee, Math.max(100, baseFee, premium)),
+    inclusion: Math.min(
+      policy.maxInclusionFee,
+      Math.max(policy.minInclusionFee ?? 100, baseFee, premium)
+    ),
     remaining: policy.maxTransactionFee,
+    minInclusionFee: policy.minInclusionFee,
+    maxInclusionFee: policy.maxInclusionFee,
   };
 }

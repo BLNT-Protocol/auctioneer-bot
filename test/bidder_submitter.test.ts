@@ -360,6 +360,7 @@ describe('BidderSubmitter', () => {
       const bid = quotedLiquidation();
       APP_CONFIG.liquidationFees = {
         profitBps: 500,
+        minInclusionFee: 2500,
         maxInclusionFee: 3000,
         maxTransactionFee: 10000,
       };
@@ -368,6 +369,8 @@ describe('BidderSubmitter', () => {
       expect(await bidderSubmitter.submit(bid)).toBe(true);
       expect(mockedSorobanHelper.submitTransaction.mock.calls[0][2]?.feeBudget).toEqual({
         inclusion: 3000,
+        minInclusionFee: 2500,
+        maxInclusionFee: 3000,
         remaining: 10000,
       });
       expect(bidderSubmitter.isDeferred(bid.auctionEntry, 1000)).toBe(true);

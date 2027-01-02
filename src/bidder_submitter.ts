@@ -468,7 +468,10 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
         const feeBudget = policy
           ? liquidationBudget(
               policy,
-              APP_CONFIG.baseFee ?? 5000,
+              Math.max(
+                APP_CONFIG.baseFee ?? 5000,
+                est_profit > 10 ? (APP_CONFIG.highBaseFee ?? 10000) : 0
+              ),
               est_profit,
               auction,
               await sorobanHelper.loadPoolOracle(entry.pool_id),

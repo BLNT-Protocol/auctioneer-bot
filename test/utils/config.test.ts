@@ -90,6 +90,19 @@ describe('validateAppConfig', () => {
     expect(config.maxTransactionFee).toBe(20000);
   });
 
+  it('allows a fixed liquidation bid but rejects an invalid or unaffordable minimum', () => {
+    const fees = { profitBps: 0, maxInclusionFee: 50000, maxTransactionFee: 200000 };
+    const config = (minInclusionFee: unknown) => ({
+      ...buildConfig(),
+      liquidationFees: { ...fees, minInclusionFee },
+    });
+    expect(validateAppConfig(config(50000))).toBe(true);
+    for (const value of [null, 99, 100.5, '15000', 50001]) {
+      expect(validateAppConfig(config(value))).toBe(false);
+    }
+    expect(validateAppConfig({ ...config(25001), maxTransactionFee: 25000 })).toBe(false);
+  });
+
   it('should return true for valid config with optional fields', () => {
     const config = buildConfig();
     config.fallbackRpcURLs = ['https://rpc.example.com'];

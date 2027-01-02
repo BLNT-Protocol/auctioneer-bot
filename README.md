@@ -109,15 +109,23 @@ The following settings in `data/config.json` are independent. Set a lower `maxTr
   "maxTransactionFee": 1000000,
   "liquidationFees": {
     "profitBps": 50,
+    "minInclusionFee": 25001,
     "maxInclusionFee": 50000,
     "maxTransactionFee": 200000
   }
 }
 ```
 
-With `liquidationFees`, only user liquidation fills replace the usual percentile and high-priority fee selection. The bot converts estimated gross profit on the planned fill to XLM and offers `profitBps` basis points of it, rounded down to stroops. For example, 50 basis points of 0.4 XLM is 20,000 stroops. The floor is the greater of `baseFee` and 100 stroops, subject to both caps. Missing, nonpositive, future-dated or older-than-five-minute prices for XLM or any quoted asset disable the premium. Zero or negative estimated profit also uses the capped floor.
+The optional `liquidationFees` policy affects BLNT V3 user liquidation fills only. Stellar [fee statistics](https://developers.stellar.org/docs/data/apis/rpc/api-reference/methods/getFeeStats) summarize fees paid on past ledgers. They do not reveal a competing bidder's maximum for the next ledger. A higher bid can help during congestion. It cannot guarantee inclusion, execution order or a successful fill.
 
-All three `liquidationFees` fields are required integers. `profitBps` ranges from 0 to 10,000. `maxInclusionFee` is at least 100 stroops. `liquidationFees.maxTransactionFee` must cover that inclusion limit. The smaller of the global and liquidation limits applies. The bot reduces the inclusion bid if necessary and defers the fill when fewer than 100 stroops remain after resources.
+The bot targets the highest of the following bids, subject to the inclusion and total fee limits.
+
+- The optional `minInclusionFee` (default 100 stroops). The example assumes a competing single-operation bid of 25,000 stroops. A minimum of 25,001 exceeds it even when p90 is much lower.
+- The primary RPC's Soroban p90 plus one stroop. The lookup runs alongside the account read with a 500 ms timeout. If it fails, the other inputs still apply. Set the minimum equal to `maxInclusionFee` for a fixed bid that skips this lookup.
+- `baseFee`. If estimated profit exceeds 10 oracle units, the bot uses the larger of `baseFee` and `highBaseFee`.
+- `profitBps` basis points of estimated gross profit on the planned fill, converted to XLM and rounded down to stroops. Missing, nonpositive, future-dated or older-than-five-minute prices disable this component, as does nonpositive estimated profit.
+
+All fee fields are integers. The three required fields are `profitBps` (0 to 10,000), `maxInclusionFee` (at least 100 stroops) and `maxTransactionFee` (at least the inclusion limit). The smaller of the global and liquidation total limits applies. Leave room for resource fees and any automatic restoration. The bot reduces its bid to fit these limits and defers the fill if it cannot afford the configured minimum. A fixed minimum applies even to small fills and can exceed estimated profit.
 
 ### Configuration
 

@@ -258,6 +258,93 @@ describe('SorobanHelper simulation retry', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it.each([
+    // p90, policy quote, expected signed inclusion (excluding resources)
+    ['12000', 25001, 25001],
+    ['38000', 25001, 38001],
+    ['30000', 45000, 45000],
+    ['65000', 25001, 50000],
+    ['bad', 25001, 25001],
+    [undefined, 25001, 25001],
+  ] as const)(
+    'prices a liquidation with p90 %s and policy quote %i at %i stroops',
+    async (p90, inclusion, expected) => {
+      useRpc(1);
+      const { helper, op, key, simulate, send } = fixture();
+      const stats = jest.mocked(rpc.Server.prototype.getFeeStats);
+      if (p90 === undefined) stats.mockRejectedValue(new Error('timeout'));
+      else stats.mockResolvedValue({ sorobanInclusionFee: { p90 } } as rpc.Api.GetFeeStatsResponse);
+      simulate.mockReset().mockResolvedValue(simulated(1700));
+      const feeBudget = {
+        inclusion,
+        minInclusionFee: 25001,
+        maxInclusionFee: 50000,
+        remaining: 200000,
+      };
+      await expect(helper.submitTransaction(op, key, { feeBudget })).rejects.toThrow('mock send');
+      expect(stats.mock.contexts[0]).toHaveProperty('serverURL.origin', APP_CONFIG.rpcURL);
+      const signed = send.mock.calls[0][0];
+      expect(signed.signatures).toHaveLength(1);
+      expect(Number(signed.fee) - 1700).toBe(expected);
+    }
+  );
+
+  it('uses a fixed liquidation bid without waiting for fee statistics', async () => {
+    const { helper, op, key, simulate, send } = fixture();
+    simulate.mockReset().mockResolvedValue(simulated(1700));
+    const feeBudget = {
+      inclusion: 25001,
+      minInclusionFee: 25001,
+      maxInclusionFee: 25001,
+      remaining: 30000,
+    };
+    await expect(helper.submitTransaction(op, key, { feeBudget })).rejects.toThrow('mock send');
+    expect(rpc.Server.prototype.getFeeStats).not.toHaveBeenCalled();
+    expect(send.mock.calls[0][0].fee).toBe('26701');
+  });
+
+  it('preserves the minimum after revised simulation and refuses to sign an underbid', async () => {
+    const { helper, op, key, retrySimulation, simulate, send } = fixture();
+    const sign = jest.spyOn(key, 'sign');
+    simulate.mockResolvedValueOnce(simulated(5000));
+    const feeBudget = {
+      inclusion: 25001,
+      minInclusionFee: 25001,
+      maxInclusionFee: 50000,
+      remaining: 30000,
+    };
+    await expect(
+      helper.submitTransaction(op, key, { feeBudget, retrySimulation })
+    ).rejects.toBeInstanceOf(FeeLimitError);
+    expect(rpc.Server.prototype.getFeeStats).toHaveBeenCalledTimes(1);
+    expect(retrySimulation).toHaveBeenCalledTimes(1);
+    expect(sign).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('reserves the configured inclusion minimum before signing a restore', async () => {
+    const { helper, op, key, simulate, send } = fixture();
+    const sign = jest.spyOn(key, 'sign');
+    simulate.mockReset().mockResolvedValue({
+      ...simulated(1000),
+      restorePreamble: {
+        minResourceFee: '4000',
+        transactionData: new SorobanDataBuilder().setResourceFee(4000),
+      },
+    });
+    const feeBudget = {
+      inclusion: 25001,
+      minInclusionFee: 25001,
+      maxInclusionFee: 50000,
+      remaining: 30000,
+    };
+    await expect(helper.submitTransaction(op, key, { feeBudget })).rejects.toBeInstanceOf(
+      FeeLimitError
+    );
+    expect(sign).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it('applies the smaller global limit even when the liquidation budget permits more', async () => {
     const { helper, op, key, simulate, send } = fixture();
     jest.replaceProperty(APP_CONFIG, 'maxTransactionFee', 6000);

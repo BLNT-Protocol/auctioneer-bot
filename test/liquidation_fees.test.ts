@@ -26,7 +26,7 @@ describe('liquidation inclusion fee', () => {
     liquidationBudget(policy, 5000, profit, auction, oracle, db, Networks.PUBLIC);
 
   it('converts the quoted profit share into stroops and clamps both small and large fills', () => {
-    expect(quote(1)).toEqual({ inclusion: 250000, remaining: 600000 });
+    expect(quote(1)).toEqual({ inclusion: 250000, remaining: 600000, maxInclusionFee: 500000 });
     expect(quote(3).inclusion).toBe(500000);
     expect(quote(0.0001).inclusion).toBe(5000);
     expect(quote(-1).inclusion).toBe(5000);
@@ -36,7 +36,17 @@ describe('liquidation inclusion fee', () => {
     ).toBe(500000);
   });
 
-  it('uses only the base fee when XLM or a quote input has no reliable price', () => {
+  it('keeps the configured minimum when XLM is unavailable and raises the bid for a valuable fill', () => {
+    const fees = { ...policy, minInclusionFee: 25001 };
+    expect(liquidationBudget(fees, 5000, 1, auction, oracle, db, Networks.TESTNET).inclusion).toBe(
+      25001
+    );
+    expect(liquidationBudget(fees, 5000, 1, auction, oracle, db, Networks.PUBLIC).inclusion).toBe(
+      250000
+    );
+  });
+
+  it('disables the profit premium when XLM or a quote input has no reliable price', () => {
     expect(
       liquidationBudget(policy, 5000, 1, auction, oracle, db, Networks.TESTNET).inclusion
     ).toBe(5000);

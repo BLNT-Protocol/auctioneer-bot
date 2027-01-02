@@ -47,6 +47,7 @@ export interface PoolConfig {
 
 export interface LiquidationFees {
   profitBps: number;
+  minInclusionFee?: number;
   maxInclusionFee: number;
   maxTransactionFee: number;
 }
@@ -87,6 +88,7 @@ export interface AppConfig {
   baseFee: number | undefined;
 }
 
+const DEFAULT_MAX_TRANSACTION_FEE = 1_000_000;
 let APP_CONFIG: AppConfig;
 if (process.env.NODE_ENV !== 'test') {
   APP_CONFIG = parse<AppConfig>(readFileSync('./data/config.json', 'utf-8'));
@@ -104,13 +106,16 @@ function validRpcURL(value: unknown): boolean {
   return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.hash;
 }
 
-function validLiquidationFees(fees: LiquidationFees): boolean {
+function validLiquidationFees(fees: LiquidationFees, globalCap: number): boolean {
   return (
     !!fees &&
     Number.isSafeInteger(fees.profitBps) &&
     fees.profitBps >= 0 &&
     fees.profitBps <= 10000 &&
     validFee(fees.maxInclusionFee, 100) &&
+    (fees.minInclusionFee === undefined ||
+      (validFee(fees.minInclusionFee, 100) &&
+        fees.minInclusionFee <= Math.min(globalCap, fees.maxInclusionFee))) &&
     validFee(fees.maxTransactionFee, fees.maxInclusionFee)
   );
 }
@@ -149,7 +154,6 @@ export function validateAppConfig(config: any): boolean {
         !config.fallbackRpcURLs.every(validRpcURL) ||
         new Set([config.rpcURL, ...config.fallbackRpcURLs]).size !==
           config.fallbackRpcURLs.length + 1)) ||
-    (config.liquidationFees !== undefined && !validLiquidationFees(config.liquidationFees)) ||
     typeof config.networkPassphrase !== 'string' ||
     typeof config.backstopAddress !== 'string' ||
     typeof config.usdcAddress !== 'string' ||
@@ -171,6 +175,11 @@ export function validateAppConfig(config: any): boolean {
     (config.slackWebhook !== undefined && typeof config.slackWebhook !== 'string') ||
     (config.discordWebhook !== undefined && typeof config.discordWebhook !== 'string') ||
     (config.maxTransactionFee !== undefined && !validFee(config.maxTransactionFee, 100)) ||
+    (config.liquidationFees !== undefined &&
+      !validLiquidationFees(
+        config.liquidationFees,
+        config.maxTransactionFee ?? DEFAULT_MAX_TRANSACTION_FEE
+      )) ||
     (config.highBaseFee !== undefined && !validFee(config.highBaseFee, 0)) ||
     (config.baseFee !== undefined && !validFee(config.baseFee, 0))
   ) {
@@ -182,7 +191,7 @@ export function validateAppConfig(config: any): boolean {
   config.fillerKeypair = Keypair.fromSecret(config.fillerKeypair);
   config.slippage = config.slippage ?? 0.01;
   config.minInterestValue = config.minInterestValue ?? 20;
-  config.maxTransactionFee ??= 1_000_000;
+  config.maxTransactionFee ??= DEFAULT_MAX_TRANSACTION_FEE;
 
   return (
     config.pools.every(validatePoolConfig) &&

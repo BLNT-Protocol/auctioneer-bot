@@ -578,6 +578,29 @@ export class SorobanHelper {
     }
   }
 
+  // p90 measures previously charged fees. It can raise an auction bid, but
+  // cannot lower a configured bid or hold up a single-ledger fill indefinitely.
+  private async liquidationInclusion(budget: FeeBudget, remaining: number): Promise<number> {
+    const { inclusion, maxInclusionFee } = budget;
+    if (maxInclusionFee === undefined || inclusion >= Math.min(maxInclusionFee, remaining))
+      return inclusion;
+    try {
+      const primary = new rpc.Server(APP_CONFIG.rpcURL, { ...rpcOptions, timeout: 500 });
+      const { sorobanInclusionFee } = await primary.getFeeStats();
+      const market = Number(sorobanInclusionFee.p90);
+      if (!Number.isSafeInteger(market) || market < 0) throw new Error('Invalid p90');
+      // One stroop breaks a tie with a bidder using the same percentile.
+      const target = Math.min(maxInclusionFee, Math.max(inclusion, market + 1));
+      logger.info(
+        `Liquidation inclusion bid in stroops: policy ${inclusion}, p90 ${market}, target ${target}`
+      );
+      return target;
+    } catch {
+      logger.warn(`Soroban p90 unavailable, using liquidation bid of ${inclusion} stroops`);
+      return inclusion;
+    }
+  }
+
   async submitTransaction<T>(
     operation: string,
     keypair: Keypair,
@@ -586,8 +609,16 @@ export class SorobanHelper {
     const stellarRpc = this.signingServer();
     const cap = APP_CONFIG.maxTransactionFee;
     let remaining = Math.min(cap, options?.feeBudget?.remaining ?? cap);
-    let inclusion = options?.feeBudget?.inclusion;
-    if (inclusion === undefined) {
+    const budget = options?.feeBudget;
+    const minimum = budget?.minInclusionFee ?? Number(BASE_FEE);
+    let inclusion: number;
+    let account: Account;
+    if (budget) {
+      [account, inclusion] = await Promise.all([
+        this.rpcRequest(stellarRpc.getAccount(keypair.publicKey())),
+        this.liquidationInclusion(budget, remaining),
+      ]);
+    } else {
       const { sorobanInclusionFee } = await this.rpcRequest(stellarRpc.getFeeStats());
       inclusion =
         this.feeLevel === 'high'
@@ -595,18 +626,20 @@ export class SorobanHelper {
           : Math.max(Number(sorobanInclusionFee.p70), APP_CONFIG.baseFee ?? 5000);
       if (inclusion > remaining)
         throw new FeeLimitError('RPC inclusion fee exceeds transaction cap');
+      account = await this.rpcRequest(stellarRpc.getAccount(keypair.publicKey()));
     }
     if (
       !Number.isSafeInteger(inclusion) ||
-      inclusion < Number(BASE_FEE) ||
+      !Number.isSafeInteger(minimum) ||
+      minimum < Number(BASE_FEE) ||
+      inclusion < minimum ||
       !Number.isSafeInteger(remaining) ||
-      remaining < Number(BASE_FEE)
+      remaining < minimum
     ) {
       throw new FeeLimitError('Invalid inclusion fee or remaining transaction budget');
     }
     const fee = Math.min(inclusion, remaining).toString();
 
-    let account = await this.rpcRequest(stellarRpc.getAccount(keypair.publicKey()));
     let tx = new TransactionBuilder(account, {
       networkPassphrase: this.network.passphrase,
       fee: fee,
@@ -631,7 +664,7 @@ export class SorobanHelper {
         .setSorobanData(simResult.restorePreamble.transactionData.build())
         .addOperation(Operation.restoreFootprint({}))
         .build();
-      this.signWithinLimit(restore_tx, keypair, remaining - Number(BASE_FEE));
+      this.signWithinLimit(restore_tx, keypair, remaining - minimum);
       remaining -= Number(restore_tx.fee);
       let restore_result = await this.sendTransaction(restore_tx);
       logger.info(`Successfully restored. Tx Hash: ${restore_result.txHash}`);
@@ -649,8 +682,8 @@ export class SorobanHelper {
     if (rpc.Api.isSimulationSuccess(simResult)) {
       const resource = Number(simResult.transactionData.build().resourceFee);
       const bid = Math.min(inclusion, remaining - resource);
-      if (!Number.isSafeInteger(resource) || resource < 0 || bid < Number(BASE_FEE))
-        throw new FeeLimitError('Resource fee leaves no inclusion budget');
+      if (!Number.isSafeInteger(resource) || resource < 0 || bid < minimum)
+        throw new FeeLimitError(`Resource fee leaves fewer than ${minimum} stroops for inclusion`);
       if (bid.toString() !== tx.fee)
         tx = TransactionBuilder.cloneFrom(tx, { fee: bid.toString() }).build();
       logger.info(
@@ -683,7 +716,7 @@ export class SorobanHelper {
       const replacement = await options?.retrySimulation?.(error.type, simResult.latestLedger);
       if (replacement) {
         return this.submitTransaction(replacement, keypair, {
-          feeBudget: { inclusion, remaining },
+          feeBudget: { inclusion, remaining, minInclusionFee: minimum },
           prepareAuthForLedger: options?.prepareAuthForLedger,
           beforeSend: options?.beforeSend,
         });
