@@ -4,6 +4,7 @@ import {
   Contract,
   Keypair,
   Networks,
+  Operation,
   SorobanDataBuilder,
   Transaction,
   nativeToScVal,
@@ -11,10 +12,21 @@ import {
   scValToNative,
 } from '@stellar/stellar-sdk';
 import { SorobanHelper } from '../../src/utils/soroban_helper';
+import { APP_CONFIG } from '../../src/utils/config';
+import { useRpc } from '../../src/utils/rpc_source';
 import { FeeLimitError } from '../../src/liquidation_fees';
 import { MissedLedger } from '../../src/liquidation_settlement';
 
-jest.mock('../../src/utils/config.js', () => ({ APP_CONFIG: {} }));
+jest.mock('../../src/utils/config.js', () => ({
+  APP_CONFIG: {
+    rpcURL: 'https://primary.example',
+    fallbackRpcURLs: ['https://backup.example'],
+    networkPassphrase: Networks.TESTNET,
+    maxTransactionFee: 1_000_000,
+    baseFee: 5000,
+    highBaseFee: 10000,
+  },
+}));
 
 const COMET = 'CDQMIKIHKA5UY3FQJ2UDTLNX3GOPD3GPNZWSPTOBVOHEUMQJQXOPC7Y3';
 const TOKEN_IN = 'CCW67TSZV3SSS2HXMBQ5JFGCKJNXKZM7UQUWUZPUTHXSTZLEO7SJMI75';
@@ -50,11 +62,13 @@ describe('SorobanHelper Comet quotes', () => {
 });
 
 describe('SorobanHelper simulation retry', () => {
-  afterEach(() => jest.restoreAllMocks());
+  afterEach(() => {
+    useRpc(0);
+    jest.restoreAllMocks();
+  });
 
   function fixture() {
-    const helper = Object.create(SorobanHelper.prototype) as SorobanHelper;
-    helper.network = { rpc: 'https://invalid.example', passphrase: Networks.TESTNET };
+    const helper = new SorobanHelper();
     const key = Keypair.random();
     const op = new Contract(COMET).call('submit').toXDR('base64');
     const replacement = new Contract(COMET).call('submit', nativeToScVal(1n)).toXDR('base64');
@@ -121,6 +135,156 @@ describe('SorobanHelper simulation retry', () => {
       result: { auth: [], retval: nativeToScVal(1n) },
     };
   }
+
+  it('pins the full signing and receipt path to the primary while a backup is selected', async () => {
+    useRpc(1);
+    const { helper, key, op, simulate, send } = fixture();
+    expect(SorobanHelper.forObservation().network.rpc).toBe('https://backup.example');
+    simulate.mockReset().mockResolvedValue(simulated(500));
+    send.mockImplementation(async (tx) => {
+      return {
+        status: 'PENDING',
+        hash: Buffer.from(tx.hash()).toString('hex'),
+      } as rpc.Api.SendTransactionResponse;
+    });
+    const lookup = jest
+      .spyOn(rpc.Server.prototype, 'getTransaction')
+      .mockImplementation(async (hash) => {
+        return {
+          status: 'SUCCESS',
+          ledger: 126,
+          txHash: hash,
+          resultXdr: { toXDR: () => '' },
+        } as unknown as rpc.Api.GetSuccessfulTransactionResponse;
+      });
+    const result = await helper.submitTransaction(op, key);
+    await helper.lookupTransaction(result.txHash, 126);
+    await helper.submitClassicTransaction(Operation.manageData({ name: 'test', value: 'ok' }), key);
+    for (const method of [
+      jest.mocked(rpc.Server.prototype.getFeeStats),
+      jest.mocked(rpc.Server.prototype.getAccount),
+      simulate,
+      send,
+      lookup,
+    ]) {
+      expect(method).toHaveBeenCalled();
+      for (const server of method.mock.contexts) {
+        expect(server).toHaveProperty('serverURL.origin', APP_CONFIG.rpcURL);
+      }
+    }
+    expect(lookup).toHaveBeenCalledTimes(3);
+    expect(send.mock.calls.map(([tx]) => tx.fee)).toEqual(['5500', '5000']);
+  });
+
+  it.each([0, 1])('forbids signing and reconciliation on observation helper %i', async (index) => {
+    useRpc(index);
+    const { key, op, simulate, send } = fixture();
+    const helper = SorobanHelper.forObservation();
+    const sign = jest.spyOn(key, 'sign');
+    const receipt = jest.spyOn(rpc.Server.prototype, 'getTransaction');
+    await expect(helper.submitTransaction(op, key)).rejects.toThrow('primary RPC');
+    await expect(
+      helper.submitClassicTransaction(Operation.manageData({ name: 'test', value: 'ok' }), key)
+    ).rejects.toThrow('primary RPC');
+    await expect(helper.lookupTransaction('hash', 126)).rejects.toThrow('primary RPC');
+    expect(rpc.Server.prototype.getFeeStats).not.toHaveBeenCalled();
+    expect(rpc.Server.prototype.getAccount).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+    expect(receipt).not.toHaveBeenCalled();
+    expect(sign).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('does not substitute a backup when the primary is unavailable or on the wrong network', async () => {
+    useRpc(1);
+    const { helper, key, op, send } = fixture();
+    const sign = jest.spyOn(key, 'sign');
+    jest.spyOn(rpc.Server.prototype, 'getNetwork').mockResolvedValue({
+      passphrase: 'wrong network',
+      protocolVersion: '30',
+    });
+    await expect(helper.verifySigningNetwork()).rejects.toThrow('network mismatch');
+    jest.mocked(rpc.Server.prototype.getAccount).mockRejectedValue(new Error('unavailable'));
+    await expect(helper.submitTransaction(op, key)).rejects.toThrow('unavailable');
+    expect(rpc.Server.prototype.getAccount).toHaveBeenCalledTimes(1);
+    expect(sign).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('does not reuse observation token data during signing', async () => {
+    useRpc(1);
+    const { helper, simulate } = fixture();
+    const tokens = (token: string) => ({
+      ...simulated(100),
+      result: { auth: [], retval: nativeToScVal([token]) },
+    });
+    simulate
+      .mockReset()
+      .mockResolvedValueOnce(tokens(TOKEN_IN))
+      .mockResolvedValueOnce(tokens(TOKEN_OUT));
+    await expect(SorobanHelper.forObservation().loadCometTokens(COMET)).resolves.toEqual([
+      TOKEN_IN,
+    ]);
+    await expect(helper.loadCometTokens(COMET)).resolves.toEqual([TOKEN_OUT]);
+    expect(simulate).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['medium', 'high'] as const)(
+    'rejects a %s percentile fee above the global limit before signing',
+    async (level) => {
+      const { helper, op, key, send } = fixture();
+      helper.setFeeLevel(level);
+      const sign = jest.spyOn(key, 'sign');
+      jest.mocked(rpc.Server.prototype.getFeeStats).mockResolvedValue({
+        sorobanInclusionFee: { p70: '1000001', p90: '1000002' },
+      } as rpc.Api.GetFeeStatsResponse);
+      await expect(helper.submitTransaction(op, key)).rejects.toBeInstanceOf(FeeLimitError);
+      expect(sign).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    }
+  );
+
+  it('limits classic fees and ordinary Soroban resource fees even without a liquidation policy', async () => {
+    const { helper, op, key, simulate, send } = fixture();
+    jest.replaceProperty(APP_CONFIG, 'maxTransactionFee', 6000);
+    const sign = jest.spyOn(key, 'sign');
+    simulate.mockReset().mockResolvedValue(simulated(5901));
+    await expect(helper.submitTransaction(op, key)).rejects.toBeInstanceOf(FeeLimitError);
+    helper.setFeeLevel('high');
+    await expect(
+      helper.submitClassicTransaction(Operation.manageData({ name: 'test', value: 'ok' }), key)
+    ).rejects.toBeInstanceOf(FeeLimitError);
+    expect(sign).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('applies the smaller global limit even when the liquidation budget permits more', async () => {
+    const { helper, op, key, simulate, send } = fixture();
+    jest.replaceProperty(APP_CONFIG, 'maxTransactionFee', 6000);
+    simulate.mockReset().mockResolvedValue(simulated(5600));
+    await expect(
+      helper.submitTransaction(op, key, {
+        feeBudget: { inclusion: 5000, remaining: 12000 },
+      })
+    ).rejects.toThrow('mock send');
+    expect(send.mock.calls[0][0].fee).toBe('6000');
+  });
+
+  it('rejects a restore that would exhaust the global cap before it is signed', async () => {
+    const { helper, op, key, simulate, send } = fixture();
+    jest.replaceProperty(APP_CONFIG, 'maxTransactionFee', 6000);
+    const sign = jest.spyOn(key, 'sign');
+    simulate.mockReset().mockResolvedValue({
+      ...simulated(100),
+      restorePreamble: {
+        minResourceFee: '5000',
+        transactionData: new SorobanDataBuilder().setResourceFee(5000),
+      },
+    });
+    await expect(helper.submitTransaction(op, key)).rejects.toBeInstanceOf(FeeLimitError);
+    expect(sign).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
 
   it('caps the signed fee after a revised simulation and reports an accepted miss', async () => {
     const { helper, op, key, retrySimulation, simulate, send } = fixture();
@@ -202,6 +366,39 @@ describe('SorobanHelper simulation retry', () => {
       })
     ).rejects.toThrow('mock send');
     expect(send.mock.calls.map(([tx]) => tx.fee)).toEqual(['3000', '7000']);
+  });
+
+  it('retains the global budget through restoration and a revised simulation without a liquidation policy', async () => {
+    const { helper, op, key, simulate, send, failure, retrySimulation } = fixture();
+    jest.replaceProperty(APP_CONFIG, 'maxTransactionFee', 10000);
+    const sign = jest.spyOn(key, 'sign');
+    simulate
+      .mockReset()
+      .mockResolvedValueOnce({
+        ...simulated(100),
+        restorePreamble: {
+          minResourceFee: '2000',
+          transactionData: new SorobanDataBuilder().setResourceFee(2000),
+        },
+      })
+      .mockResolvedValueOnce(failure(1209))
+      .mockResolvedValueOnce(simulated(7000));
+    send.mockResolvedValueOnce({
+      status: 'PENDING',
+      hash: 'restore',
+    } as rpc.Api.SendTransactionResponse);
+    jest.spyOn(rpc.Server.prototype, 'getTransaction').mockResolvedValueOnce({
+      status: 'SUCCESS',
+      txHash: 'restore',
+      ledger: 124,
+      resultXdr: { toXDR: () => '' },
+    } as unknown as rpc.Api.GetSuccessfulTransactionResponse);
+    await expect(helper.submitTransaction(op, key, { retrySimulation })).rejects.toBeInstanceOf(
+      FeeLimitError
+    );
+    expect(retrySimulation).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls.map(([tx]) => tx.fee)).toEqual(['3000']);
+    expect(sign).toHaveBeenCalledTimes(1);
   });
 
   it('polls the original hash on duplicate broadcast without sending a second time', async () => {

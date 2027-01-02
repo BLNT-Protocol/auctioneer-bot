@@ -11,7 +11,7 @@ import {
 import { FeeLimitError, liquidationBudget } from './liquidation_fees.js';
 import { calculateAuctionFill } from './auction.js';
 import { prepareInterestBid } from './bid_token.js';
-import { getFillerAvailableBalances, managePositions } from './filler.js';
+import { canFillerBid, getFillerAvailableBalances, managePositions } from './filler.js';
 import { APP_CONFIG } from './utils/config.js';
 import {
   AuctioneerDatabase,
@@ -343,7 +343,8 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
 
   // @dev: Return true to acknowledge the submission, or false to retry
   async submit(submission: BidderSubmission): Promise<boolean> {
-    let sorobanHelper = new SorobanHelper();
+    // Reprice from the primary, independent of the RPC that suggested the bid.
+    const sorobanHelper = new SorobanHelper();
 
     switch (submission.type) {
       case BidderSubmissionType.BID:
@@ -393,6 +394,9 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
       }
       if (this.isDeferred(entry, ledger)) return true;
       const nextLedger = ledger + 1;
+      // A backup can see creation before the primary. Wait for the primary to
+      // cover that ledger before treating a missing auction as deleted.
+      if (entry.start_block > nextLedger) return true;
 
       const auction = await sorobanHelper.loadAuction(
         entry.pool_id,
@@ -400,10 +404,7 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
         entry.auction_type
       );
 
-      if (
-        entry.auction_type === AuctionType.Liquidation &&
-        auction?.data.block !== entry.start_block
-      ) {
+      if (auction?.data.block !== entry.start_block) {
         // Discard only the queued instance. A replacement may already be tracked.
         this.db.deleteAuctionEntry(
           entry.pool_id,
@@ -413,7 +414,11 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
         );
         return true;
       }
-      if (auction === undefined) {
+      if (
+        entry.filler !== APP_CONFIG.fillerKeypair.publicKey() ||
+        !canFillerBid(entry.pool_id, auction.data)
+      ) {
+        logger.warn(`Skipping unapproved auction for ${entry.pool_id} / ${entry.user_id}`);
         return true;
       }
 
@@ -445,10 +450,6 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
         }
         // Wait for both simulation and execution to agree on an empty bid.
         if (age === ZERO_BID_AGE - 1) return true;
-        if (entry.filler !== APP_CONFIG.fillerKeypair.publicKey()) {
-          logger.warn(`Skipping liquidation queued for a different filler in ${entry.pool_id}`);
-          return true;
-        }
       }
 
       stage = 'pricing';

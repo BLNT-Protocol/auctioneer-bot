@@ -13,7 +13,9 @@ async function main() {
   const source = new RpcSource();
   let { index } = await source.select();
   useRpc(index);
-  await validateBot(new SorobanHelper());
+  const primary = new SorobanHelper();
+  await primary.verifySigningNetwork();
+  await validateBot(primary);
 
   // spawn child processes
   const worker = fork('./lib/worker.js', [], { env: { ...process.env, PROCESS_NAME: 'worker' } });
@@ -25,7 +27,6 @@ async function main() {
   function publishRpc(selected: number) {
     index = selected;
     useRpc(index);
-    worker.send({ type: 'rpc', index });
     bidder.send({ type: 'rpc', index });
   }
   publishRpc(index);
@@ -117,7 +118,7 @@ async function main() {
     try {
       const head = await source.select();
       if (head.index !== index) publishRpc(head.index);
-      const poolEventHandler = new PoolEventHandler(db, new SorobanHelper(), worker);
+      const poolEventHandler = new PoolEventHandler(db, SorobanHelper.forObservation(), worker);
       try {
         await runCollector(worker, bidder, db, head.server, poolEventHandler, head.ledger);
       } catch (error) {

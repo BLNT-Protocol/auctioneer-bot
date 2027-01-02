@@ -19,7 +19,7 @@ import {
   FillerUnwind,
 } from '../src/bidder_submitter';
 import { prepareInterestBid } from '../src/bid_token';
-import { getFillerAvailableBalances, managePositions } from '../src/filler';
+import { canFillerBid, getFillerAvailableBalances, managePositions } from '../src/filler';
 import { AuctioneerDatabase, AuctionEntry, AuctionType, FilledAuctionEntry } from '../src/utils/db';
 import { logger } from '../src/utils/logger';
 import { sendNotification } from '../src/utils/notifier';
@@ -80,11 +80,6 @@ describe('BidderSubmitter', () => {
   let mockDb: AuctioneerDatabase;
   let mockedSorobanHelper = new SorobanHelper() as jest.Mocked<SorobanHelper>;
   let mockedSorobanHelperConstructor = SorobanHelper as jest.MockedClass<typeof SorobanHelper>;
-  mockedSorobanHelper.network = {
-    rpc: 'test-rpc',
-    passphrase: 'test-pass',
-    opts: { allowHttp: true },
-  };
   mockedSorobanHelperConstructor.mockReturnValue(mockedSorobanHelper);
 
   const mockedSendSlackNotif = sendNotification as jest.MockedFunction<typeof sendNotification>;
@@ -101,6 +96,7 @@ describe('BidderSubmitter', () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    jest.mocked(canFillerBid).mockImplementation(jest.requireActual('../src/filler').canFillerBid);
     mockedSorobanHelper.loadLatestLedger.mockResolvedValue(999);
     APP_CONFIG.auctionFillerAddress = undefined;
     APP_CONFIG.liquidationFees = undefined;
@@ -148,6 +144,14 @@ describe('BidderSubmitter', () => {
     expect(mockedCalcAuctionFill).not.toHaveBeenCalled();
     expect(mockDb.deleteAuctionEntry).toHaveBeenCalledWith(mockPool.id, entry.user_id, 0, 499);
     expect(mockDb.setFilledAuctionEntry).not.toHaveBeenCalled();
+  });
+
+  it('keeps a newly observed auction while the signing primary is behind its creation ledger', async () => {
+    const bid = liquidation(1001);
+    expect(await bidderSubmitter.submit(bid)).toBe(true);
+    expect(mockedSorobanHelper.loadAuction).not.toHaveBeenCalled();
+    expect(mockDb.deleteAuctionEntry).not.toHaveBeenCalled();
+    expect(mockedSorobanHelper.submitTransaction).not.toHaveBeenCalled();
   });
 
   it('drops replaced auctions and waits through the last positive bid ledger', async () => {
@@ -493,6 +497,25 @@ describe('BidderSubmitter', () => {
       ).toBeUndefined();
       expect(bidderSubmitter.submissions).toHaveLength(0);
     });
+  });
+
+  it('checks supported assets again using the primary auction before pricing or signing', async () => {
+    const bid = liquidation(800);
+    const auction = new Auction(bid.auctionEntry.user_id, AuctionType.Liquidation, {
+      block: 800,
+      bid: new Map([['unsupported', 1n]]),
+      lot: new Map(),
+    });
+    mockedSorobanHelper.loadAuction.mockResolvedValue(auction);
+    jest.replaceProperty(APP_CONFIG.pools[0], 'supportedBid', ['USD']);
+    try {
+      expect(await bidderSubmitter.submit(bid)).toBe(true);
+      expect(canFillerBid).toHaveBeenCalledWith(mockPool.id, auction.data);
+      expect(mockedCalcAuctionFill).not.toHaveBeenCalled();
+      expect(mockedSorobanHelper.submitTransaction).not.toHaveBeenCalled();
+    } finally {
+      jest.restoreAllMocks();
+    }
   });
 
   it('should submit a bid successfully', async () => {

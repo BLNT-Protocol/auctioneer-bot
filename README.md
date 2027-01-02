@@ -87,19 +87,24 @@ The collector checks the network passphrase when it first connects to each provi
 
 With at least one URL in `fallbackRpcURLs`, **startup requires fresh responses from at least two providers** on the configured network. A single-provider configuration still needs only its primary. The collector allows the leading provider to be up to eight ledgers ahead of the second-highest fresh head. If no peer is available within eight ledgers of the last selected ledger, one provider can continue within a limit that grows by one ledger per elapsed second, with the same eight-ledger margin. A larger jump needs a second current provider. These limits apply before the collector dispatches a ledger or advances its checkpoint.
 
-Add trusted providers for the same network in `fallbackRpcURLs`. The collector temporarily deprioritizes a provider for ten seconds following an event collection failure or a reported bidder RPC failure. Existing signing attempts keep their original provider. The bidder checks the original hash before replacing an uncertain bid. When backups are configured, the collector keeps the event checkpoint if the provider lacks the requested history. Ensure a provider retains that range.
+**Signing always uses `rpcURL`.** Use a primary you trust, such as a local node or an authenticated HTTPS endpoint. Startup also requires the primary to pass network and pool validation. The worker uses the primary for planning. Before bidding, the submitter reloads the auction, checks the auction instance and supported assets, and recalculates the fill on the primary. Account reads, fee estimates, simulation, submission and receipt checks stay on that endpoint. If the primary is unavailable, observation can continue but signing waits for the primary. Keep enough history on the primary to reconcile pending fills.
+
+Use independent providers for the same network in `fallbackRpcURLs`. They can supply events, monitoring data and preliminary quotes. An unreliable backup can still delay discovery or cause missed bids. The collector temporarily deprioritizes a provider for ten seconds following an event collection failure or a reported bidder RPC failure. With backups configured, the event checkpoint stays in place if a provider lacks the requested history.
 
 A ledger gap that crosses a known liquidation target triggers a high-priority alert. The bidder processes the current ledger while the collector catches up on events. An accepted transaction missing from a closed ledger with verified history may indicate inclusion contention. A competing partial fill, a failed simulation, an execution failure and an RPC behind the target ledger are logged separately. A missing hash alone cannot establish the reason for a missed bid.
 
 After confirmed non-inclusion, the bidder immediately queues a fresh calculation if the same auction is still tracked and open. It checks the remaining amounts, account state and current price before signing again. Unconfirmed, pruned or mismatched receipts keep the original pending record.
 
-#### Optional liquidation fee budget
+#### Transaction fee limits
 
-The following example shows two independent top-level settings in `data/config.json`. Both can be omitted. Substitute a trusted endpoint and choose limits appropriate for your filler.
+The top-level `maxTransactionFee` defaults to **1,000,000 stroops (0.1 XLM)**. This limit always applies to both signing accounts, including classic payments, auction creation, fills, claims, cleanup and unwinds. A Soroban attempt shares one budget across automatic restoration, revised simulation and the final operation. The bot checks the assembled fee including resources before every signature. Separate submissions and subsequent retries each have their own budget. The cap does not limit aggregate spending or asset transfers.
+
+The following settings in `data/config.json` are independent. Set a lower `maxTransactionFee` if appropriate. Omitting `liquidationFees` retains percentile-based pricing under the global cap.
 
 ```json
 {
   "fallbackRpcURLs": ["https://backup.example.com"],
+  "maxTransactionFee": 1000000,
   "liquidationFees": {
     "profitBps": 50,
     "maxInclusionFee": 50000,
@@ -110,7 +115,7 @@ The following example shows two independent top-level settings in `data/config.j
 
 With `liquidationFees`, only user liquidation fills replace the usual percentile and high-priority fee selection. The bot converts estimated gross profit on the planned fill to XLM and offers `profitBps` basis points of it, rounded down to stroops. For example, 50 basis points of 0.4 XLM is 20,000 stroops. The floor is the greater of `baseFee` and 100 stroops, subject to both caps. Missing, nonpositive, future-dated or older-than-five-minute prices for XLM or any quoted asset disable the premium. Zero or negative estimated profit also uses the capped floor.
 
-All three fields are required integers. `profitBps` ranges from 0 to 10,000. `maxInclusionFee` is at least 100 stroops. `maxTransactionFee` must cover the inclusion limit and fit in an unsigned 32-bit integer. It caps the combined fee bids for a single attempt, including resources and any automatic restoration. The bot reduces the inclusion bid if necessary and defers the fill when fewer than 100 stroops remain after resources. A new attempt gets a new budget. These limits do not cap cumulative costs, the value of a position or subsequent unwind fees.
+All three `liquidationFees` fields are required integers. `profitBps` ranges from 0 to 10,000. `maxInclusionFee` is at least 100 stroops. `liquidationFees.maxTransactionFee` must cover that inclusion limit. The smaller of the global and liquidation limits applies. The bot reduces the inclusion bid if necessary and defers the fill when fewer than 100 stroops remain after resources.
 
 ### Configuration
 
@@ -122,7 +127,9 @@ YieldBlent pools, please see [example.config.json](./example.config.json).
 | Field                          | Description                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`                         | A descriptive name for your bot instance.                                                                                                                                                                                                                                                                                                                                                                        |
-| `rpcURL`                       | The URL of the Soroban RPC endpoint.                                                                                                                                                                                                                                                                                                                                                                             |
+| `rpcURL`                       | Trusted primary Soroban RPC endpoint for signing and reconciliation. |
+| `fallbackRpcURLs`              | Optional array of additional observation endpoints on the same network. |
+| `maxTransactionFee`            | Total fee ceiling for each submission attempt, from 100 to 4,294,967,295 stroops. Defaults to 1,000,000. |
 | `networkPassphrase`            | The network passphrase identifying the Stellar network.                                                                                                                                                                                                                                                                                                                                                          |
 | `backstopAddress`              | The address of the BLNT v3 backstop contract.                                                                                                                                                                                                                                                                                                                                                                    |
 | `usdcAddress`                  | The address of the USDC token contract.                                                                                                                                                                                                                                                                                                                                                                          |

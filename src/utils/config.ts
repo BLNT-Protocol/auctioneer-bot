@@ -55,6 +55,7 @@ export interface AppConfig {
   name: string;
   rpcURL: string;
   fallbackRpcURLs?: string[];
+  maxTransactionFee: number;
   liquidationFees?: LiquidationFees;
   networkPassphrase: string;
   backstopAddress: string;
@@ -109,11 +110,17 @@ function validLiquidationFees(fees: LiquidationFees): boolean {
     Number.isSafeInteger(fees.profitBps) &&
     fees.profitBps >= 0 &&
     fees.profitBps <= 10000 &&
-    Number.isSafeInteger(fees.maxInclusionFee) &&
-    fees.maxInclusionFee >= 100 &&
-    Number.isSafeInteger(fees.maxTransactionFee) &&
-    fees.maxTransactionFee >= fees.maxInclusionFee &&
-    fees.maxTransactionFee <= 0xffffffff
+    validFee(fees.maxInclusionFee, 100) &&
+    validFee(fees.maxTransactionFee, fees.maxInclusionFee)
+  );
+}
+
+function validFee(value: unknown, minimum: number): boolean {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= minimum &&
+    value <= 0xffffffff
   );
 }
 
@@ -163,9 +170,9 @@ export function validateAppConfig(config: any): boolean {
     (config.profits !== undefined && !Array.isArray(config.profits)) ||
     (config.slackWebhook !== undefined && typeof config.slackWebhook !== 'string') ||
     (config.discordWebhook !== undefined && typeof config.discordWebhook !== 'string') ||
-    (config.highBaseFee !== undefined && typeof config.highBaseFee !== 'number') ||
-    (config.baseFee !== undefined &&
-      (!Number.isSafeInteger(config.baseFee) || config.baseFee < 0 || config.baseFee > 0xffffffff))
+    (config.maxTransactionFee !== undefined && !validFee(config.maxTransactionFee, 100)) ||
+    (config.highBaseFee !== undefined && !validFee(config.highBaseFee, 0)) ||
+    (config.baseFee !== undefined && !validFee(config.baseFee, 0))
   ) {
     console.log('Invalid app config');
     return false;
@@ -175,6 +182,7 @@ export function validateAppConfig(config: any): boolean {
   config.fillerKeypair = Keypair.fromSecret(config.fillerKeypair);
   config.slippage = config.slippage ?? 0.01;
   config.minInterestValue = config.minInterestValue ?? 20;
+  config.maxTransactionFee ??= 1_000_000;
 
   return (
     config.pools.every(validatePoolConfig) &&

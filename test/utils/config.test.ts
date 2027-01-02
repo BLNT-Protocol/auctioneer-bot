@@ -74,6 +74,20 @@ describe('validateAppConfig', () => {
     expect(validateAppConfig(config)).toBe(true);
     expect(config.slippage).toEqual(0.01);
     expect(config.minInterestValue).toEqual(20);
+    expect(config.maxTransactionFee).toBe(1_000_000);
+  });
+
+  it('validates the mandatory transaction ceiling and both configured fee levels', () => {
+    for (const maxTransactionFee of [null, 0, 99, 100.1, Infinity, '1000', 2 ** 32]) {
+      expect(validateAppConfig({ ...buildConfig(), maxTransactionFee })).toBe(false);
+    }
+    for (const fee of [-1, 1.2, NaN, 2 ** 32]) {
+      expect(validateAppConfig({ ...buildConfig(), baseFee: fee })).toBe(false);
+      expect(validateAppConfig({ ...buildConfig(), highBaseFee: fee })).toBe(false);
+    }
+    const config = { ...buildConfig(), maxTransactionFee: 20000 };
+    expect(validateAppConfig(config)).toBe(true);
+    expect(config.maxTransactionFee).toBe(20000);
   });
 
   it('should return true for valid config with optional fields', () => {

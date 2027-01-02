@@ -5,7 +5,7 @@ import { logger } from './logger.js';
 import { NotificationLevel, sendNotification } from './notifier.js';
 
 // Each process has its own copy. Only the endpoint index crosses the IPC boundary.
-// Helpers take a snapshot at construction so a switch never splits a signing attempt.
+// Only observation helpers use this index. Signing stays on the configured primary.
 let activeIndex = 0;
 
 export function useRpc(index: number): void {

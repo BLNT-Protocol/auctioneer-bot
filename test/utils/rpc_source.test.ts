@@ -1,6 +1,9 @@
-import { AuctionType, ContractErrorType, type Pool } from '@blnt-protocol/blnt-sdk';
+import { ContractErrorType, type Pool } from '@blnt-protocol/blnt-sdk';
 import { Keypair, rpc } from '@stellar/stellar-sdk';
+import { BidderSubmissionType, BidderSubmitter } from '../../src/bidder_submitter';
+import { inMemoryAuctioneerDb } from '../helpers/mocks';
 import { APP_CONFIG } from '../../src/utils/config';
+import { AuctionType } from '../../src/utils/db';
 import { logger } from '../../src/utils/logger';
 import { sendNotification } from '../../src/utils/notifier';
 import { RpcSource, useRpc } from '../../src/utils/rpc_source';
@@ -17,7 +20,9 @@ jest.mock('../../src/utils/notifier.js', () => ({
   NotificationLevel: { HIGH: 'high' },
   sendNotification: jest.fn(),
 }));
-jest.mock('../../src/utils/logger.js', () => ({ logger: { warn: jest.fn(), error: jest.fn() } }));
+jest.mock('../../src/utils/logger.js', () => ({
+  logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn() },
+}));
 
 describe('RPC selection', () => {
   const head = (sequence: number, age = 0) =>
@@ -43,11 +48,12 @@ describe('RPC selection', () => {
     const { latest, source } = fixture();
     latest.mockResolvedValueOnce(head(100)).mockResolvedValueOnce(head(102));
     useRpc((await source.select()).index);
-    const first = new SorobanHelper();
+    const first = SorobanHelper.forObservation();
     expect(first.network.rpc).toBe('https://two.example');
+    expect(new SorobanHelper().network.rpc).toBe('https://one.example');
     latest.mockResolvedValue(head(103));
     useRpc((await source.select()).index);
-    expect(new SorobanHelper().network.rpc).toBe('https://one.example');
+    expect(SorobanHelper.forObservation().network.rpc).toBe('https://one.example');
     expect(first.network.rpc).toBe('https://two.example');
     expect(() => useRpc(2)).toThrow();
   });
@@ -222,6 +228,42 @@ describe('RPC selection', () => {
       );
     });
 
+    it('rechecks a queued auction on the primary when a backup is one ledger ahead', async () => {
+      const { latest, source } = fixture();
+      latest
+        .mockResolvedValueOnce(head(100))
+        .mockResolvedValueOnce(head(101))
+        .mockResolvedValue(head(100));
+      useRpc((await source.select()).index);
+      expect(SorobanHelper.forObservation().network.rpc).toBe('https://two.example');
+      const entries = jest
+        .spyOn(rpc.Server.prototype, 'getLedgerEntries')
+        .mockResolvedValue({ entries: [], latestLedger: 100 });
+      const simulate = jest
+        .spyOn(rpc.Server.prototype, 'simulateTransaction')
+        .mockRejectedValue(new Error('unexpected simulation'));
+      const db = inMemoryAuctioneerDb();
+      try {
+        const auctionEntry = {
+          pool_id: pool,
+          user_id: user,
+          auction_type: AuctionType.Liquidation,
+          start_block: 80,
+          fill_block: 101,
+          updated: 100,
+          filler: Keypair.random().publicKey(),
+        };
+        db.setAuctionEntry(auctionEntry);
+        await new BidderSubmitter(db).submit({ type: BidderSubmissionType.BID, auctionEntry });
+        expect(entries).toHaveBeenCalledTimes(1);
+        expect(entries.mock.contexts[0]).toHaveProperty('serverURL.origin', APP_CONFIG.rpcURL);
+        expect(db.getAuctionEntry(pool, user, AuctionType.Liquidation)).toBeUndefined();
+        expect(simulate).not.toHaveBeenCalled();
+      } finally {
+        db.close();
+      }
+    });
+
     it.each([
       [
         'auction',
@@ -238,7 +280,7 @@ describe('RPC selection', () => {
       const entries = jest
         .spyOn(rpc.Server.prototype, 'getLedgerEntries')
         .mockRejectedValue(failure);
-      await expect(read(new SorobanHelper())).rejects.toBe(failure);
+      await expect(read(SorobanHelper.forObservation())).rejects.toBe(failure);
       expect(entries).toHaveBeenCalledTimes(1);
       expect(send).toHaveBeenCalledTimes(1);
       expect(send).toHaveBeenCalledWith({ type: 'rpcFailure', index: 0 });
@@ -247,7 +289,7 @@ describe('RPC selection', () => {
     });
 
     it('reports SDK oracle read failures once, without retrying the request', async () => {
-      const helper = new SorobanHelper();
+      const helper = SorobanHelper.forObservation();
       const failure = new Error('oracle RPC unavailable');
       const loadOracle = jest.fn().mockRejectedValue(failure);
       jest.spyOn(helper, 'loadPool').mockResolvedValue({ loadOracle } as unknown as Pool);
@@ -258,7 +300,7 @@ describe('RPC selection', () => {
     });
 
     it('distinguishes a missing backstop auction from a rejected simulation request', async () => {
-      const helper = new SorobanHelper();
+      const helper = SorobanHelper.forObservation();
       const failure = new Error('simulation RPC unavailable');
       jest
         .spyOn(rpc.Server.prototype, 'simulateTransaction')
@@ -282,7 +324,7 @@ describe('RPC selection', () => {
         entries: [],
         latestLedger: 103,
       });
-      const helper = new SorobanHelper();
+      const helper = SorobanHelper.forObservation();
       await expect(
         helper.loadAuction(pool, user, AuctionType.Liquidation)
       ).resolves.toBeUndefined();
@@ -292,7 +334,7 @@ describe('RPC selection', () => {
     });
 
     it('ignores failures from a previous provider after a switch', async () => {
-      const helper = new SorobanHelper();
+      const helper = SorobanHelper.forObservation();
       useRpc(1);
       const failure = new Error('old provider unavailable');
       jest.spyOn(rpc.Server.prototype, 'getLedgerEntries').mockRejectedValue(failure);
