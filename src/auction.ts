@@ -15,7 +15,7 @@ import { stringify } from './utils/json.js';
 import { logger } from './utils/logger.js';
 import { SorobanHelper } from './utils/soroban_helper.js';
 import { loadAndValidateAuctionFiller, planAtomicBid } from './utils/auction_filler.js';
-import { PROTOCOL_FEE_AUCTION_TYPE } from './utils/auction_type.js';
+import { isHelperAuction, PROTOCOL_FEE_AUCTION_TYPE } from './utils/auction_type.js';
 
 const PROTOCOL_FEE_AUCTION = PROTOCOL_FEE_AUCTION_TYPE as AuctionType;
 const FILL_PROTOCOL_FEE_AUCTION = 10 as RequestType;
@@ -29,6 +29,8 @@ export interface AuctionFill {
   lotValue: number;
   // The expected bid value the filler will pay
   bidValue: number;
+  // Upper bound in USDC base units for the larger of simulation and execution.
+  atomicMaxUsdcIn?: bigint;
   // The USDC cost quoted for the full, unscaled bid. Only set for interest auctions, where it limits
   // what the filler may spend acquiring the bid token.
   fullBidValue?: number;
@@ -41,6 +43,7 @@ export interface AuctionValue {
   effectiveLiabilities: number;
   lotValue: number;
   bidValue: number;
+  fullAtomicCost?: bigint;
 }
 
 export async function calculateAuctionFill(
@@ -51,7 +54,14 @@ export async function calculateAuctionFill(
   db: AuctioneerDatabase
 ): Promise<AuctionFill> {
   try {
-    const pool = await sorobanHelper.loadPool(poolConfig.poolAddress);
+    // Owner and Comet validation are independent of reserve reads. Cache
+    // these bindings only on this helper, never across signer attempts.
+    const [pool] = await Promise.all([
+      sorobanHelper.loadPool(poolConfig.poolAddress),
+      isHelperAuction(auction.type) && APP_CONFIG.auctionFillerAddress
+        ? loadAndValidateAuctionFiller(sorobanHelper)
+        : undefined,
+    ]);
     const poolOracle = await sorobanHelper.loadPoolOracle(poolConfig.poolAddress);
 
     const auctionValue = await calculateAuctionValue(auction, pool, poolOracle, sorobanHelper, db);
@@ -139,6 +149,10 @@ export async function calculateBlockFillAndPercent(
     fillBlockDelay = 200 + (bidValue - maxBidAmount) / (bidValue / 200);
   }
   fillBlockDelay = Math.min(Math.max(Math.ceil(fillBlockDelay), 0), 400);
+  // A competitive atomic bid has a single input cap for both simulation and
+  // execution. On the declining side price the earlier, larger amount first.
+  const coverSimulation = isHelperAuction(auction.type) && !!APP_CONFIG.atomicFees;
+  if (coverSimulation && fillBlockDelay > 200) fillBlockDelay = Math.min(400, fillBlockDelay + 1);
   // apply force fill auction boundries to profit calculations
   if (poolConfig.forceFill) {
     fillBlockDelay = Math.min(fillBlockDelay, 350);
@@ -149,6 +163,15 @@ export async function calculateBlockFillAndPercent(
     fillBlockDelay = Math.min(nextLedger - auction.data.block, 400);
   }
 
+  const atomicCap = (delay: number) => {
+    if (!coverSimulation) return undefined;
+    const [token, full] = auction.data.bid.entries().next().value ?? [];
+    if (!token || !full || full < 0n || auctionValue.fullAtomicCost === undefined)
+      throw new Error('Missing atomic bid quote');
+    const simulation = Math.max(auction.data.block + delay, nextLedger) - 1;
+    const amount = auction.scale(simulation, fillPercent)[0].data.bid.get(token)!;
+    return FixedMath.mulCeil(auctionValue.fullAtomicCost, amount, full);
+  };
   let bidScalar = fillBlockDelay <= 200 ? 1 : 1 - Math.max(0, fillBlockDelay - 200) / 200;
   let lotScalar = fillBlockDelay < 200 ? fillBlockDelay / 200 : 1;
 
@@ -168,7 +191,10 @@ export async function calculateBlockFillAndPercent(
         purchaseScalar = shortfall > 0n ? Number(shortfall) / Number(fullBid) : 0;
       }
     }
-    const usdcMaxIn = auctionValue.bidValue * purchaseScalar * 1.01; // allow for 1% slippage
+    const cap = atomicCap(fillBlockDelay);
+    // Atomic caps already include the configured route slippage.
+    const usdcMaxIn =
+      cap === undefined ? auctionValue.bidValue * purchaseScalar * 1.01 : FixedMath.toFloat(cap, 7);
     if (usdcMaxIn > usdcBalance) {
       const additionalUsdcNeeded = usdcMaxIn - usdcBalance;
       const usdcStepSize = auctionValue.bidValue / 200;
@@ -384,6 +410,7 @@ export async function calculateBlockFillAndPercent(
     requests,
     lotValue: lotValue * lotScalar * (fillPercent / 100),
     bidValue: bidValue * bidScalar * (fillPercent / 100),
+    ...(coverSimulation ? { atomicMaxUsdcIn: atomicCap(fillBlockDelay) } : {}),
     ...(auction.type === AuctionType.Interest ? { fullBidValue: bidValue } : {}),
   };
 }
@@ -409,6 +436,7 @@ export async function calculateAuctionValue(
   let lotValue = 0;
   let effectiveLiabilities = 0;
   let bidValue = 0;
+  let fullAtomicCost: bigint | undefined;
   const reserves = pool.reserves;
   for (const [assetId, amount] of auction.data.lot) {
     if (
@@ -453,23 +481,18 @@ export async function calculateAuctionValue(
       }
       effectiveLiabilities += reserve.toEffectiveAssetFromDTokenFloat(amount) * oraclePrice;
       bidValue += reserve.toAssetFromDTokenFloat(amount) * (dbPrice ?? oraclePrice);
-    } else if (auction.type === AuctionType.Interest) {
-      // When configured, value the same atomic canonical-Comet route used for execution.
-      if (APP_CONFIG.auctionFillerAddress) {
-        const config = await loadAndValidateAuctionFiller(sorobanHelper);
-        const plan = await planAtomicBid(assetId, amount, config, sorobanHelper);
-        bidValue += FixedMath.toFloat(plan.maxUsdcIn, 7);
-      } else {
-        bidValue += await valueTierTokenBid(assetId, amount, poolOracle, db, sorobanHelper);
-      }
-    } else if (auction.type === PROTOCOL_FEE_AUCTION) {
+    } else if (usesHeldBidTokens(auction)) {
+      bidValue += await valueTierTokenBid(assetId, amount, poolOracle, db, sorobanHelper);
+    } else if (isHelperAuction(auction.type)) {
+      if (auction.data.bid.size !== 1) throw new Error('Expected a single atomic bid token');
       const config = await loadAndValidateAuctionFiller(sorobanHelper);
       const plan = await planAtomicBid(assetId, amount, config, sorobanHelper);
+      fullAtomicCost = plan.maxUsdcIn;
       bidValue += FixedMath.toFloat(plan.maxUsdcIn, 7);
     } else {
       throw new Error(`Failed to value bid asset: ${assetId}`);
     }
   }
 
-  return { effectiveCollateral, effectiveLiabilities, lotValue, bidValue };
+  return { effectiveCollateral, effectiveLiabilities, lotValue, bidValue, fullAtomicCost };
 }

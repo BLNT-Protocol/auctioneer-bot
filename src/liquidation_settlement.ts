@@ -145,7 +145,7 @@ async function completeLiquidation(
   return [...before, ...requests, ...after];
 }
 
-export function checkLiquidationTarget(auction: Auction, nextLedger: number, target: number): void {
+export function checkAuctionTarget(auction: Auction, nextLedger: number, target: number): void {
   // A repayment of a now-empty bid would fail or affect pre-existing debt.
   const zeroAt = auction.data.block + ZERO_BID_AGE;
   if (
@@ -153,7 +153,7 @@ export function checkLiquidationTarget(auction: Auction, nextLedger: number, tar
     target < nextLedger ||
     (nextLedger < zeroAt && target >= zeroAt)
   )
-    throw new RequoteLiquidation();
+    throw new RequoteAuction();
 }
 
 export function liquidationOptions(
@@ -164,14 +164,14 @@ export function liquidationOptions(
   nextLedger: number
 ): SubmitTransactionOptions {
   return {
-    prepareAuthForLedger: (_, target) => checkLiquidationTarget(auction, nextLedger, target),
+    prepareAuthForLedger: (_, target) => checkAuctionTarget(auction, nextLedger, target),
     retrySimulation: async (error, ledger) => {
       if (error !== ContractErrorType.InternalReserveNotFound) return undefined;
       const revised = await completeLiquidation(helper, config, auction, ledger, requests);
       if (!revised) return undefined;
       const current = await helper.loadAuction(config.poolAddress, auction.user, auction.type);
-      if (liquidationState(auction.data, current?.data) !== 'unchanged') {
-        throw new RequoteLiquidation();
+      if (auctionState(auction.data, current?.data) !== 'unchanged') {
+        throw new RequoteAuction();
       }
       const owner = APP_CONFIG.fillerKeypair.publicKey();
       return new PoolContractV2(config.poolAddress).submit({
@@ -185,7 +185,7 @@ export function liquidationOptions(
 }
 
 // Compare the stored amounts, never the time-scaled execution quote.
-export function liquidationState(previous: AuctionData, current?: AuctionData) {
+export function auctionState(previous: AuctionData, current?: AuctionData) {
   if (!current) return 'closed';
   if (current.block !== previous.block) return 'replaced';
   return sameSide(previous.bid, current.bid) && sameSide(previous.lot, current.lot)
@@ -197,10 +197,10 @@ function sameSide(a: Map<string, bigint>, b: Map<string, bigint>): boolean {
   return a.size === b.size && [...a].every(([asset, amount]) => b.get(asset) === amount);
 }
 
-export class RequoteLiquidation extends Error {}
+export class RequoteAuction extends Error {}
 
 export class MissedLedger extends Error {
   constructor(readonly receipt: rpc.Api.GetMissingTransactionResponse) {
-    super('Accepted liquidation expired without inclusion');
+    super('Accepted fill expired without inclusion');
   }
 }

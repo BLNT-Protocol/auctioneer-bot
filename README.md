@@ -1,6 +1,6 @@
 # Auctioneer Bot
 
-The auctioneer bot monitors BLNT v3 pools to create and bid on auctions. This includes user liquidation auctions, bad debt auctions, and interest auctions. The auctioneer focuses on completeness and pool safety over profit, but the existing code can be modified to meet any use case.
+The auctioneer bot monitors BLNT V3 pools, creates and fills user liquidation, bad debt and interest auctions, and can fill protocol-fee auctions with the [atomic auction filler](#using-the-atomic-auction-filler).
 
 The BLNT v3 contracts are derived from Blend v2. For background on pools and auctions, see [the Blend docs](https://docs.blend.capital/tech-docs/core-contracts/lending-pool) and the [BLNT v3 contract specification](https://github.com/BLNT-Protocol/blnt-contracts-v3/blob/main/docs/V3_SYSTEM_SPEC.md).
 
@@ -42,6 +42,32 @@ This bot does not automatically unwind all positions it bids on. It is recommend
 
 Certain auctions cause your filler to take on liabilities, and if these assets are not cleared in a timely manner, could result in the filler also getting liquidated.
 
+### Using the atomic auction filler
+
+The [blnt-interest-auction-filler contract](https://github.com/BLNT-Protocol/blnt-interest-auction-filler) lets an operator fund interest (type 2) and protocol-fee (type 3) bids from USDC. The bot calls `fill_interest` or `fill_protocol_fee` for you. Liquidation and bad debt fills go directly to the pool.
+
+1. Follow the [v1.0.0 deployment guide](https://github.com/BLNT-Protocol/blnt-interest-auction-filler/blob/v1.0.0/docs/DEPLOYMENT.md) in the contract repository. Use the **public** Stellar address of the bot's `fillerKeypair` as `BLNT_FILLER_OWNER`. Each operator deploys an instance from the shared WASM or verifies an existing one with `make mainnet-verify`. Keep the deployment record and signing secrets private.
+2. In the contract repository, set `BLNT_FILLER_CONTRACT` to the verified instance ID (`C...`) and run the command below. Merge the five fields into the top level of the bot's `data/config.json`. Keep the existing configuration and confirm that `backstopAddress` and `usdcAddress` match the record's `backstop` and `usdc` bindings.
+
+   ```sh
+   jq '.contract | {
+     auctionFillerAddress: .id,
+     auctionFillerBlntAddress: .constructor_bindings.blnt,
+     auctionFillerXlmAddress: .constructor_bindings.xlm,
+     auctionFillerBlntUsdcAddress: .constructor_bindings.blnt_usdc,
+     auctionFillerBlntXlmAddress: .constructor_bindings.blnt_xlm
+   }' "deployments/mainnet-${BLNT_FILLER_CONTRACT}.json"
+   ```
+
+3. For each pool, include the desired tier tokens in `supportedBid` for interest auctions and the canonical BLNT address for protocol-fee auctions. Include the reserve assets you can receive in `supportedLot`. The owner needs a USDC balance, trustlines for classic assets it receives, and enough XLM for fees above the 50 XLM floor.
+4. Restart the bot with the same data directory. Startup checks the owner, pool backstop and both Comet token pairs. The contract does not expose all constructor bindings, so keep the deployment record for verification.
+
+#### Verify a fill and claim
+
+Find the fill transaction hash in the bidder's `Successful bid on auction` log or the `filled_auctions` table. Check the successful helper invocation and reserve transfers to your instance in a Stellar explorer. Then find `Claimed atomic auction lot` in the bidder log. Verify that the second transaction calls `claim` on that instance and transfers the assets to the owner. One claim may collect the balance of several fills. Check the actual transfers, since a claim can also succeed with an empty balance.
+
+With [competitive atomic fees](#competitive-atomic-fees), the claim ID ends in the original fill hash. The bot saves the claim with the signed attempt, then moves it to `pending_claims` when the fill is confirmed. An uncertain receipt keeps the attempt pending for lookup by hash. Keep the SQLite database across restarts so the bot can resume both steps.
+
 ### Backstop Tiers
 
 Each pool has up to three backstop tiers, and interest auctions rotate between them. The bid for an interest auction is the token of the selected tier: USDC, XLM, or the canonical BLNT:USDC or BLNT:XLM Comet LP.
@@ -54,7 +80,7 @@ When `auctionFillerAddress` is configured, the filler account only needs USDC in
 - **BLNT:XLM LP** - acquired through an exact-output USDC-to-BLNT swap followed by a single-sided BLNT deposit.
 - **Protocol-fee BLNT** - acquired through an exact-output USDC-to-BLNT swap.
 
-The helper caps USDC and intermediate BLNT input, returns unused input, and atomically rolls back every transfer, swap, LP mint, and fill if any step fails. Successful auction lots remain in the helper until its owner claims them; the bot automatically queues that claim.
+The helper caps USDC and intermediate BLNT input, returns unused input, and atomically rolls back every transfer, swap, LP mint, and fill if any step fails. Successful auction lots remain in the helper until its owner claims them. The bot automatically queues that claim.
 
 Without `auctionFillerAddress`, interest auctions use the legacy non-atomic fallback: the bot may acquire XLM through the Stellar DEX, mint the required tier token, approve the backstop, and fill in separate transactions. Assets acquired by a failed or superseded fallback fill remain in the filler account for later use. Protocol-fee auctions require the atomic helper and are ignored when it is not configured. The filler keeps 50 XLM in reserve for fees and needs a trustline to the USDC asset.
 
@@ -133,6 +159,28 @@ All settings are integers. Required fields are `profitBps` (1–10,000), `maxInc
 
 **A profitable estimate can still lose money.** A competing fill in the execution ledger can shrink the lot or invalidate the transaction. [Stellar charges fees on a failed execution](https://developers.stellar.org/docs/learn/fundamentals/fees-resource-limits-metering#when-a-transaction-fails). A higher bid cannot guarantee inclusion or execution order. Unwind costs and slippage are estimates. Actual unwind and cleanup transactions have their own global fee limits. The auction limit does not cover these separate operations or asset losses.
 
+#### Competitive atomic fees
+
+To enable profit-based inclusion bids for helper fills, add `atomicFees` alongside the five [helper settings](#using-the-atomic-auction-filler). It accepts the same limits in stroops as [`liquidationFees`](#transaction-fee-limits). Each policy is optional and independent. Omitting `atomicFees` keeps percentile pricing for helper fills. Omit all five helper settings and `atomicFees` to use the separate acquisition and approval flow for interest auctions.
+
+```json
+{
+  "atomicFees": {
+    "profitBps": 8500,
+    "slippageBps": 100,
+    "unwindFeeReserve": 1000000,
+    "minInclusionFee": 25001,
+    "maxInclusionFee": 50000,
+    "maxTransactionFee": 200000,
+    "maxAuctionFee": 300000
+  }
+}
+```
+
+The bot values the scaled reserve assets, subtracts the higher of the bid estimate and the helper's maximum USDC input, and reserves `unwindFeeReserve` for the later claim. On a declining bid, the input cap must also cover the larger amount at simulation. The helper refunds unused input. The fee calculation deducts slippage on the lot, prior spending, restoration and simulated resources before applying `profitBps`. The global cap still applies. A fill that cannot afford the minimum waits for fresh pricing, even with `forceFill`.
+
+Before signing, the bot checks the auction at the simulation ledger, available USDC, and XLM above the balance floor and claim reserve. It requires fresh prices for the lot assets, USDC and XLM using the same five-minute limit as liquidations. The cost estimate values USDC at the higher of par and its quoted price. Each signed fill is valid for one ledger. The cumulative budget is separate for each network, pool, auction type, backstop and start ledger. Claims use ordinary transaction pricing and the global cap. The claim reserve is an estimate, and a failed fill can still cost fees.
+
 ### Configuration
 
 For an example config file configured to monitor the BLNT V3 mainnet Fixed and
@@ -147,6 +195,7 @@ YieldBlent pools, please see [example.config.json](./example.config.json).
 | `fallbackRpcURLs`              | Optional array of additional observation endpoints on the same network. |
 | `maxTransactionFee`            | Total fee ceiling for each submission attempt, from 100 to 4,294,967,295 stroops. Defaults to 1,000,000. |
 | `liquidationFees`              | Optional profit and cumulative fee limits for user liquidation fills. See [Transaction fee limits](#transaction-fee-limits). |
+| `atomicFees`                   | Optional profit and cumulative fee limits for atomic interest and protocol-fee fills. See [Competitive atomic fees](#competitive-atomic-fees). |
 | `networkPassphrase`            | The network passphrase identifying the Stellar network.                                                                                                                                                                                                                                                                                                                                                          |
 | `backstopAddress`              | The address of the BLNT v3 backstop contract.                                                                                                                                                                                                                                                                                                                                                                    |
 | `usdcAddress`                  | The address of the USDC token contract.                                                                                                                                                                                                                                                                                                                                                                          |

@@ -25,7 +25,7 @@ async function main() {
       useRpc(message.index);
       if (!initialized) {
         initialized = true;
-        submissionQueue.recoverPendingLiquidations();
+        submissionQueue.recoverPendingFills();
         submissionQueue.recoverPendingClaims();
       }
       return;

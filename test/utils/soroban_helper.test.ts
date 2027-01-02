@@ -16,8 +16,8 @@ import {
 import { SorobanHelper } from '../../src/utils/soroban_helper';
 import { APP_CONFIG } from '../../src/utils/config';
 import { useRpc } from '../../src/utils/rpc_source';
-import { FeeLimitError } from '../../src/liquidation_fees';
-import { MissedLedger, RequoteLiquidation } from '../../src/liquidation_settlement';
+import { FeeLimitError } from '../../src/auction_fees';
+import { MissedLedger, RequoteAuction } from '../../src/liquidation_settlement';
 
 jest.mock('../../src/utils/config.js', () => ({
   APP_CONFIG: {
@@ -91,7 +91,11 @@ describe('SorobanHelper loadAllowance', () => {
 
   const load = () => {
     const helper = Object.create(SorobanHelper.prototype) as SorobanHelper;
-    (helper as any).network = { rpc: 'http://localhost', passphrase: 'test', opts: { allowHttp: true } };
+    (helper as any).network = {
+      rpc: 'http://localhost',
+      passphrase: 'test',
+      opts: { allowHttp: true },
+    };
     return helper.loadAllowance(TOKEN_IN, FILLER, BACKSTOP);
   };
 
@@ -397,11 +401,11 @@ describe('SorobanHelper simulation retry', () => {
     };
     const revalidate = jest
       .fn()
-      .mockRejectedValueOnce(new RequoteLiquidation())
+      .mockRejectedValueOnce(new RequoteAuction())
       .mockResolvedValueOnce(26000)
       .mockResolvedValueOnce(26001);
     const submit = () => helper.submitTransaction(op, key, { feeBudget, revalidate });
-    await expect(submit()).rejects.toBeInstanceOf(RequoteLiquidation);
+    await expect(submit()).rejects.toBeInstanceOf(RequoteAuction);
     expect(revalidate).toHaveBeenCalledWith(125);
     await expect(submit()).rejects.toBeInstanceOf(FeeLimitError);
     expect(sign).not.toHaveBeenCalled();
@@ -417,8 +421,79 @@ describe('SorobanHelper simulation retry', () => {
         .spyOn(rpc.Server.prototype, 'getLedgerEntries')
         .mockResolvedValue({ latestLedger, entries: [] });
       await expect(helper.loadAuction(COMET, key.publicKey(), 0, 125)).rejects.toBeInstanceOf(
-        RequoteLiquidation
+        RequoteAuction
       );
+    }
+  );
+
+  it.each([1, 2])('pins type %i get_auction to the fill simulation ledger', async (type) => {
+    const { helper, key, simulate } = fixture();
+    simulate.mockReset().mockResolvedValue(simulated(500));
+    await expect(helper.loadAuction(COMET, key.publicKey(), type, 126)).rejects.toBeInstanceOf(
+      RequoteAuction
+    );
+  });
+
+  it.each([0, 3])(
+    'loads public type %i from the exact temporary key, including closed auctions',
+    async (type) => {
+      const { helper, simulate } = fixture();
+      const user = TOKEN_OUT;
+      const struct = (fields: Record<string, xdr.ScVal>) =>
+        xdr.ScVal.scvMap(
+          Object.entries(fields).map(
+            ([name, val]) => new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(name), val })
+          )
+        );
+      const key = xdr.ScVal.scvVec([
+        xdr.ScVal.scvSymbol('Auction'),
+        struct({
+          auct_type: xdr.ScVal.scvU32(type),
+          user: Address.fromString(user).toScVal(),
+        }),
+      ]);
+      const side = (asset: string) =>
+        xdr.ScVal.scvMap([
+          new xdr.ScMapEntry({
+            key: Address.fromString(asset).toScVal(),
+            val: nativeToScVal(10n, { type: 'i128' }),
+          }),
+        ]);
+      const val = xdr.LedgerEntryData.contractData(
+        new xdr.ContractDataEntry({
+          ext: xdr.ExtensionPoint.fromXDR('AAAAAA==', 'base64'),
+          contract: Address.fromString(COMET).toScAddress(),
+          key,
+          durability: xdr.ContractDataDurability.temporary,
+          val: struct({
+            bid: side(TOKEN_OUT),
+            block: xdr.ScVal.scvU32(123),
+            lot: side(TOKEN_IN),
+          }),
+        })
+      );
+      const read = jest
+        .spyOn(rpc.Server.prototype, 'getLedgerEntries')
+        .mockResolvedValueOnce({
+          latestLedger: 125,
+          entries: [{ val }],
+        } as rpc.Api.GetLedgerEntriesResponse)
+        .mockResolvedValue({ latestLedger: 126, entries: [] });
+      const snapshot = await helper.loadAuctionSnapshot(COMET, user, type);
+      expect(snapshot.ledger).toBe(125);
+      expect(snapshot.auction?.data).toMatchObject({
+        block: 123,
+        bid: new Map([[TOKEN_OUT, 10n]]),
+        lot: new Map([[TOKEN_IN, 10n]]),
+      });
+      const requested = xdr.expectUnionVariant(read.mock.calls[0][0], 'contractData').contractData;
+      expect(requested.key.toXDR('base64')).toBe(key.toXDR('base64'));
+      expect(requested.durability).toBe(xdr.ContractDataDurability.temporary);
+      await expect(helper.loadAuction(COMET, user, type, 125)).rejects.toBeInstanceOf(
+        RequoteAuction
+      );
+      await expect(helper.loadAuctionSnapshot(COMET, user, type)).resolves.toEqual({ ledger: 126 });
+      expect(simulate).not.toHaveBeenCalled();
     }
   );
 

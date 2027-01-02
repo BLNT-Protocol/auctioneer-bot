@@ -62,7 +62,8 @@ CREATE TABLE IF NOT EXISTS filled_auctions (
 CREATE INDEX IF NOT EXISTS idx_filler ON filled_auctions(filler);
 
 -- Atomic auction lots remain in the helper until an owner-authorized claim succeeds.
--- Recording the claim before submission makes ambiguous fills and restarts recoverable.
+-- Tracked fills promote their claim here on confirmation. Other helper fills
+-- persist it directly before submission.
 CREATE TABLE IF NOT EXISTS pending_claims (
     id TEXT PRIMARY KEY,
     filler_address TEXT NOT NULL,
@@ -71,7 +72,8 @@ CREATE TABLE IF NOT EXISTS pending_claims (
     assets JSON NOT NULL
 );
 
--- Signed, single-ledger liquidation attempts. Never store the signed envelope.
+-- Signed, single-ledger liquidation and atomic fill attempts. Keep the legacy
+-- table names for existing installations. Never store the signed envelope.
 CREATE TABLE IF NOT EXISTS pending_liquidations (
     id TEXT PRIMARY KEY NOT NULL,
     tx_hash TEXT UNIQUE NOT NULL,

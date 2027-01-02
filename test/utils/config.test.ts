@@ -189,6 +189,33 @@ describe('validateAppConfig', () => {
     expect(validateAppConfig(complete)).toBe(true);
   });
 
+  it('requires a complete helper and validates atomic fee limits independently', () => {
+    const fees = {
+      profitBps: 8500,
+      minInclusionFee: 25001,
+      maxInclusionFee: 50000,
+      maxTransactionFee: 100000,
+    };
+    const config = (atomicFees: unknown) => ({
+      ...buildConfig(),
+      auctionFillerAddress: 'helper',
+      auctionFillerBlntAddress: 'blnt',
+      auctionFillerXlmAddress: 'xlm',
+      auctionFillerBlntUsdcAddress: 'blnt-usdc',
+      auctionFillerBlntXlmAddress: 'blnt-xlm',
+      atomicFees,
+    });
+    expect(validateAppConfig({ ...buildConfig(), atomicFees: fees })).toBe(false);
+    expect(validateAppConfig({ ...config(fees), maxTransactionFee: 25000 })).toBe(false);
+    expect(validateAppConfig(config(null))).toBe(false);
+    expect(validateAppConfig(config({ ...fees, profitBps: 0 }))).toBe(false);
+    expect(validateAppConfig(config({ ...fees, maxAuctionFee: 25000 }))).toBe(false);
+    expect(validateAppConfig(config(fees))).toBe(true);
+    expect(
+      validateAppConfig({ ...config(fees), liquidationFees: { ...fees, profitBps: 100 } })
+    ).toBe(true);
+  });
+
   it('should reject empty auction filler deployment bindings', () => {
     const fields = [
       'auctionFillerAddress',
