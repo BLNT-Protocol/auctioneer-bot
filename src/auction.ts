@@ -29,6 +29,9 @@ export interface AuctionFill {
   lotValue: number;
   // The expected bid value the filler will pay
   bidValue: number;
+  // The USDC cost quoted for the full, unscaled bid. Only set for interest auctions, where it limits
+  // what the filler may spend acquiring the bid token.
+  fullBidValue?: number;
   // The requests to fill the auction
   requests: Request[];
 }
@@ -381,6 +384,7 @@ export async function calculateBlockFillAndPercent(
     requests,
     lotValue: lotValue * lotScalar * (fillPercent / 100),
     bidValue: bidValue * bidScalar * (fillPercent / 100),
+    ...(auction.type === AuctionType.Interest ? { fullBidValue: bidValue } : {}),
   };
 }
 

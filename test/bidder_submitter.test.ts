@@ -58,6 +58,7 @@ jest.mock('../src/utils/config.js', () => {
       fillerKeypair: Keypair.fromPublicKey(
         'GDMDYVZ7CQC2HLP3VONMAXQPGIQDNDQHQWLJZ7YTDGXUM32DVKOQHYGT'
       ),
+      slippage: 0.01,
       pools: [
         {
           poolAddress: 'CBP7NO6F7FRDHSOFQBT2L2UWYIZ2PU76JKVRYAQTG3KZSQLYAOKIF2WB', // mockPool.id
@@ -1103,6 +1104,7 @@ describe('BidderSubmitter', () => {
         percent: 100,
         block: 1000,
         bidValue: 60,
+        fullBidValue: 80,
         lotValue: 70,
         requests: [
           { request_type: RequestType.FillInterestAuction, address: backstop, amount: 100n },
@@ -1137,6 +1139,7 @@ describe('BidderSubmitter', () => {
         auction,
         100,
         1000,
+        80,
         mockedSorobanHelper,
         mockDb
       );
@@ -1238,6 +1241,7 @@ describe('BidderSubmitter', () => {
           auctionEntry: submission.auctionEntry,
           fillBlock: 1000,
           percent: 100,
+          fullBidValue: 80,
         };
       });
 
@@ -1251,11 +1255,64 @@ describe('BidderSubmitter', () => {
           auction,
           100,
           1000,
+          80,
           mockedSorobanHelper,
           mockDb,
           2
         );
+        expect(mockedCalcAuctionFill).toHaveBeenCalledWith(
+          APP_CONFIG.pools[0],
+          auction,
+          991,
+          mockedSorobanHelper,
+          mockDb
+        );
         expect(mockedSorobanHelper.submitTransaction).not.toHaveBeenCalled();
+      });
+
+      function mockRequote(block: number, fullBidValue: number) {
+        mockedSorobanHelper.loadLatestLedger.mockResolvedValue(990);
+        mockedCalcAuctionFill.mockResolvedValue({
+          percent: 100,
+          block,
+          bidValue: 60,
+          fullBidValue,
+          lotValue: 70,
+          requests: [],
+        });
+      }
+
+      it.each([
+        ['the fill block moved later', 1001, 80],
+        // e.g. a force filled auction, where the fill block is capped
+        ['the bid costs more at the same fill block', 1000, 81],
+        ['the fill is now due', 991, 80],
+      ])('does not acquire tokens if %s while queued', async (_reason, block, fullBidValue) => {
+        mockRequote(block, fullBidValue);
+
+        await expect(bidderSubmitter.submit(prep)).resolves.toBe(true);
+
+        expect(mockedPrepareInterestBid).not.toHaveBeenCalled();
+      });
+
+      it.each([
+        ['queued', 80.5, 80],
+        ['current', 75, 75],
+      ])('limits the cost to the %s quote when it is lower', async (_name, current, limit) => {
+        mockRequote(998, current);
+
+        await expect(bidderSubmitter.submit(prep)).resolves.toBe(true);
+
+        expect(mockedPrepareInterestBid).toHaveBeenCalledWith(
+          mockPool.id,
+          auction,
+          100,
+          998,
+          limit,
+          mockedSorobanHelper,
+          mockDb,
+          2
+        );
       });
 
       async function expectSkippedInterestAuction() {

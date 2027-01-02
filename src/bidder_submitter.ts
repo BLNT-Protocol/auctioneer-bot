@@ -75,6 +75,8 @@ export interface InterestBidPrep extends BaseBidderSubmission {
   fillBlock: number;
   // The percent of the auction the bot plans to fill
   percent: number;
+  // The USDC cost quoted for the full, unscaled bid when the preparation was queued
+  fullBidValue: number;
 }
 
 export interface FillerUnwind extends BaseBidderSubmission {
@@ -604,6 +606,7 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
             auction,
             fill.percent,
             nextLedger,
+            fill.fullBidValue ?? 0,
             sorobanHelper,
             this.db
           );
@@ -778,11 +781,39 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
         return true;
       }
       const auction = await this.loadQueuedAuction(sorobanHelper, prep.auctionEntry);
-      if (auction === undefined) {
+      const poolConfig = APP_CONFIG.pools.find((p) => p.poolAddress === prep.auctionEntry.pool_id);
+      if (auction === undefined || poolConfig === undefined) {
+        return true;
+      }
+      // Acquiring the bid token can't be undone, so reprice the auction first. If it got worse since
+      // it was queued, leave it for the bidder handler to quote again.
+      const fill = await calculateAuctionFill(
+        poolConfig,
+        auction,
+        currLedger + 1,
+        sorobanHelper,
+        this.db
+      );
+      const fullBidValue = fill.fullBidValue ?? 0;
+      if (
+        fill.block > prep.fillBlock ||
+        fullBidValue > prep.fullBidValue * (1 + APP_CONFIG.slippage)
+      ) {
+        logger.warn(
+          `Skipping interest auction bid preparation, the quote is worse than when it was queued\n` +
+            `Pool: ${prep.auctionEntry.pool_id}\n` +
+            `User: ${prep.auctionEntry.user_id}\n` +
+            `Fill block: ${prep.fillBlock} -> ${fill.block}\n` +
+            `Full bid value: ${prep.fullBidValue} -> ${fullBidValue}`
+        );
+        return true;
+      }
+      if (currLedger + 1 >= fill.block) {
+        // the fill moved earlier and is now due - the bid submission prepares itself
         return true;
       }
       logger.info(
-        `Preparing interest auction bid ahead of fill block ${prep.fillBlock} (current ledger ${currLedger})\n` +
+        `Preparing interest auction bid ahead of fill block ${fill.block} (current ledger ${currLedger})\n` +
           `Pool: ${prep.auctionEntry.pool_id}\n` +
           `User: ${prep.auctionEntry.user_id}`
       );
@@ -791,8 +822,10 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
       await prepareInterestBid(
         prep.auctionEntry.pool_id,
         auction,
-        prep.percent,
-        prep.fillBlock,
+        fill.percent,
+        fill.block,
+        // never accept a higher cost than the one the preparation was queued with
+        Math.min(prep.fullBidValue, fullBidValue),
         sorobanHelper,
         this.db,
         APPROVAL_LEAD_LEDGERS

@@ -535,6 +535,7 @@ describe('BidderHandler', () => {
         percent: 100,
         lotValue: 20,
         bidValue: 19,
+        fullBidValue: 21,
         requests: [],
       });
     }
@@ -551,6 +552,7 @@ describe('BidderHandler', () => {
           auctionEntry: { ...interestEntry, fill_block: 1020, updated: ledger },
           fillBlock: 1020,
           percent: 100,
+          fullBidValue: 21,
         },
         2
       );

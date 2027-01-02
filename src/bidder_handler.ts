@@ -137,6 +137,7 @@ export class BidderHandler {
                     auctionEntry: { ...auctionEntry },
                     fillBlock: fill.block,
                     percent: fill.percent,
+                    fullBidValue: fill.fullBidValue ?? 0,
                   };
                   this.submissionQueue.addSubmission(prep, 2);
                 }

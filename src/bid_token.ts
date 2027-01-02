@@ -30,6 +30,8 @@ export type TierTokenRoute =
 const BID_BUFFER_DIVISOR = 1000n;
 // approvals for the backstop are short lived, so unused allowances expire quickly
 const APPROVAL_LEDGERS = 1000;
+// USDC allowed on top of the max cost, so rounding can't block acquiring a dust shortfall
+const COST_ROUNDING = 0.00001;
 
 /** Tokens needed to simulate a fill on the last closed ledger, including the acquisition buffer. */
 export function bufferedInterestBid(
@@ -171,6 +173,7 @@ export async function valueTierTokenLot(
  * @param auction - The interest auction
  * @param percent - The percent of the auction that will be filled
  * @param ledger - The earliest ledger the fill can occur
+ * @param fullBidValue - The USDC cost quoted for the full, unscaled bid. Limits the USDC spent.
  * @param approvalLead - Extra ledgers of bid decay the approval covers, so the fill can move earlier
  *                       without needing another approval
  */
@@ -179,6 +182,7 @@ export async function prepareInterestBid(
   auction: Auction,
   percent: number,
   ledger: number,
+  fullBidValue: number,
   sorobanHelper: SorobanHelper,
   db: AuctioneerDatabase,
   approvalLead: number = 0
@@ -189,17 +193,23 @@ export async function prepareInterestBid(
   for (const [token, bidAmount] of bid) {
     const approvalAmount = approval.get(token) ?? bidAmount;
     const poolOracle = await sorobanHelper.loadPoolOracle(poolId);
-    await acquireTierToken(token, bidAmount, poolOracle, db, sorobanHelper);
+    const fullBid = FixedMath.toFloat(auction.data.bid.get(token) ?? 0n, 7);
+    const unitCost = fullBid > 0 ? fullBidValue / fullBid : 0;
+    await acquireTierToken(token, bidAmount, unitCost, poolOracle, db, sorobanHelper);
     await approveBackstop(token, approvalAmount, sorobanHelper);
   }
 }
 
 /**
  * Ensure the filler holds at least "amount" of a tier token, acquiring any shortfall with USDC
+ *
+ * @param unitCost - The quoted USDC cost per token. Nothing is acquired if the current cost of the
+ *                   shortfall is above this by more than the configured slippage.
  */
 export async function acquireTierToken(
   token: string,
   amount: bigint,
+  unitCost: number,
   poolOracle: PoolOracle,
   db: AuctioneerDatabase,
   sorobanHelper: SorobanHelper
@@ -210,15 +220,27 @@ export async function acquireTierToken(
     return;
   }
   const shortfall = amount - balance;
+  const maxCost =
+    FixedMath.toFloat(shortfall, 7) * unitCost * (1 + APP_CONFIG.slippage) + COST_ROUNDING;
+  const assertWithinMaxCost = (cost: number) => {
+    if (!(cost <= maxCost)) {
+      throw new Error(
+        `Cost to acquire tier token ${token} exceeds the quote. Cost: ${cost} USDC, Max: ${maxCost} USDC`
+      );
+    }
+  };
   const route = await getTierTokenRoute(token, sorobanHelper);
   switch (route.kind) {
     case TierTokenKind.USDC:
       throw new Error(
         `Insufficient USDC to bid. Balance: ${FixedMath.toFloat(balance, 7)}, Required: ${FixedMath.toFloat(amount, 7)}`
       );
-    case TierTokenKind.XLM:
-      await buyXlm(shortfall, getXlmPrice(poolOracle, db), sorobanHelper);
+    case TierTokenKind.XLM: {
+      const xlmPrice = getXlmPrice(poolOracle, db);
+      assertWithinMaxCost(FixedMath.toFloat(shortfall, 7) * xlmPrice);
+      await buyXlm(shortfall, xlmPrice, maxCost, sorobanHelper);
       return;
+    }
     case TierTokenKind.COMET: {
       const depositIn = await sorobanHelper.simCometDepositTokenIn(
         token,
@@ -228,8 +250,12 @@ export async function acquireTierToken(
       if (depositIn === undefined) {
         throw new Error(`Failed to simulate minting ${shortfall} of tier token: ${token}`);
       }
+      const depositPrice =
+        route.depositToken === APP_CONFIG.usdcAddress ? 1 : getXlmPrice(poolOracle, db);
+      const depositInFloat = FixedMath.toFloat(depositIn, 7);
+      assertWithinMaxCost(depositInFloat * depositPrice);
       const maxDepositIn = FixedMath.toFixed(
-        FixedMath.toFloat(depositIn, 7) * (1 + APP_CONFIG.slippage),
+        Math.min(depositInFloat * (1 + APP_CONFIG.slippage), maxCost / depositPrice),
         7
       );
       if (route.depositToken !== APP_CONFIG.usdcAddress) {
@@ -239,7 +265,10 @@ export async function acquireTierToken(
             route.depositToken
           ) ?? 0n;
         if (xlmBalance < maxDepositIn) {
-          await buyXlm(maxDepositIn - xlmBalance, getXlmPrice(poolOracle, db), sorobanHelper);
+          const xlmToBuy = maxDepositIn - xlmBalance;
+          // XLM the filler already holds uses up its share of the max cost
+          const maxSpend = maxCost * (Number(xlmToBuy) / Number(maxDepositIn));
+          await buyXlm(xlmToBuy, depositPrice, maxSpend, sorobanHelper);
         }
       }
       const op = new Contract(token).call(
@@ -265,15 +294,17 @@ export async function acquireTierToken(
  * Buy an exact amount of XLM with USDC on the Stellar DEX
  * @param amount - The amount of XLM to buy
  * @param xlmPrice - The price of XLM in USDC, used to set the max USDC spent
+ * @param maxSpend - A limit on the max USDC spent
  */
 export async function buyXlm(
   amount: bigint,
   xlmPrice: number,
+  maxSpend: number,
   sorobanHelper: SorobanHelper
 ): Promise<void> {
   const [code, issuer] = APP_CONFIG.usdcAsset.split(':');
   const xlmAmount = FixedMath.toFloat(amount, 7);
-  const sendMax = xlmAmount * xlmPrice * (1 + APP_CONFIG.slippage);
+  const sendMax = Math.min(xlmAmount * xlmPrice * (1 + APP_CONFIG.slippage), maxSpend);
   const op = Operation.pathPaymentStrictReceive({
     sendAsset: new Asset(code, issuer),
     sendMax: sendMax.toFixed(7),

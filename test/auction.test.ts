@@ -292,6 +292,30 @@ describe('auctions', () => {
         delete APP_CONFIG.auctionFillerAddress;
       });
 
+      it('returns the cost quoted for the full bid', async () => {
+        mockedValueTierTokenBid.mockResolvedValue(100);
+        mockedGetFillerProfitPct.mockReturnValue(0.1);
+        mockedGetFilledAvailableBalances.mockResolvedValue(
+          new Map([[USDC, FixedMath.toFixed(1000)]])
+        );
+        const auction = new Auction(BACKSTOP, AuctionType.Interest, {
+          lot: new Map<string, bigint>([[USDC, FixedMath.toFixed(210)]]),
+          bid: new Map<string, bigint>([[TIER_TOKEN, FULL_BID]]),
+          block: MOCK_LEDGER,
+        });
+        const fill = await calculateAuctionFill(
+          poolConfig,
+          auction,
+          MOCK_LEDGER + 300,
+          mockedSorobanHelper,
+          db
+        );
+        // the bid has decayed by half at the fill block, but the quote is for the full bid
+        expect(fill.block).toEqual(MOCK_LEDGER + 300);
+        expect(fill.bidValue).toBeCloseTo(50);
+        expect(fill.fullBidValue).toEqual(100);
+      });
+
       it('keeps a profitable early fill after preparation spends the remaining USDC', async () => {
         mockedValueTierTokenBid.mockResolvedValue(100);
         const target = await calcFill([[USDC, FixedMath.toFixed(1000)]]);
