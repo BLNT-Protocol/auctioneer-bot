@@ -133,4 +133,47 @@ describe('auction inclusion fee', () => {
       db.setPriceEntries([{ asset_id, price: 1, timestamp: now }]);
     }
   });
+
+  it('applies the configured price age limit to cached and oracle prices', () => {
+    jest.spyOn(Date, 'now').mockReturnValue(now * 1000);
+    try {
+      const aged = (age: number, maxPriceAge?: number, source: 'db' | 'oracle' = 'db') => {
+        const timestamp = now - age;
+        const prices = new PoolOracle(
+          'oracle',
+          new Map([
+            [USDC, { price: 10000000n, timestamp }],
+            [XLM, { price: 2500000n, timestamp }],
+          ]),
+          7,
+          990
+        );
+        const cache = {
+          getPriceEntry: (asset_id: string) =>
+            source === 'db' ? { asset_id, price: 1, timestamp } : undefined,
+        } as unknown as AuctioneerDatabase;
+        return () =>
+          auctionBudget(
+            { ...policy, maxPriceAge },
+            fill,
+            auction,
+            pool,
+            prices,
+            cache,
+            Networks.PUBLIC,
+            0
+          );
+      };
+      for (const source of ['db', 'oracle'] as const) {
+        expect(aged(300, undefined, source)).not.toThrow();
+        expect(aged(301, undefined, source)).toThrow(FeeLimitError);
+        expect(aged(600, 600, source)).not.toThrow();
+        expect(aged(601, 600, source)).toThrow(FeeLimitError);
+        expect(aged(61, 60, source)).toThrow(FeeLimitError);
+        expect(aged(-1, 600, source)).toThrow(FeeLimitError);
+      }
+    } finally {
+      jest.restoreAllMocks();
+    }
+  });
 });
