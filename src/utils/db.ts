@@ -1,3 +1,6 @@
+import type { AuctionData } from '@blnt-protocol/blnt-sdk';
+import type { AuctionFill } from '../auction.js';
+import { FeeLimitError } from '../liquidation_fees.js';
 import Database, { RunResult } from 'better-sqlite3';
 import { parse, stringify } from './json.js';
 import { logger } from './logger.js';
@@ -81,6 +84,20 @@ export interface FilledAuctionEntry {
   fill_block: number;
   // The timestamp (in s since epoch) the auction was filled
   timestamp: number;
+}
+
+export interface PendingLiquidation {
+  hash: string;
+  reservedFee?: number;
+  ledger: number;
+  network: string;
+  entry: AuctionEntry;
+  data: AuctionData;
+  fill: Omit<AuctionFill, 'requests'>;
+}
+
+export function auctionKey(entry: AuctionEntry): string {
+  return [entry.pool_id, entry.user_id, entry.auction_type, entry.start_block].join(':');
 }
 
 export interface PendingClaimEntry {
@@ -530,6 +547,95 @@ export class AuctioneerDatabase {
       logger.error(`Error setting filled auction entry: ${error}`);
       throw error;
     }
+  }
+
+  liquidationSpent(entry: AuctionEntry, network: string): number {
+    const row = this.db
+      .prepare('SELECT spent FROM liquidation_fees WHERE id = ?')
+      .get(network + ':' + auctionKey(entry)) as { spent: number } | undefined;
+    return row?.spent ?? 0;
+  }
+
+  // Serialize the comparison and debit across processes sharing the database.
+  reserveLiquidationFee(entry: AuctionEntry, network: string, expected: number, fee: number): void {
+    this.db
+      .transaction(() => {
+        if (
+          !Number.isSafeInteger(fee) ||
+          fee < 100 ||
+          !Number.isSafeInteger(expected + fee) ||
+          this.liquidationSpent(entry, network) !== expected
+        )
+          throw new FeeLimitError('Invalid or outdated liquidation fee reservation');
+        this.db
+          .prepare('INSERT OR REPLACE INTO liquidation_fees (id, spent) VALUES (?, ?)')
+          .run(network + ':' + auctionKey(entry), expected + fee);
+      })
+      .immediate();
+  }
+
+  savePendingLiquidation(attempt: PendingLiquidation, expectedSpent?: number): void {
+    this.db
+      .transaction(() => {
+        if (attempt.reservedFee !== undefined) {
+          if (expectedSpent === undefined)
+            throw new FeeLimitError('Missing liquidation fee budget');
+          this.reserveLiquidationFee(
+            attempt.entry,
+            attempt.network,
+            expectedSpent,
+            attempt.reservedFee
+          );
+        }
+        // Roll back the debit too if another signed attempt is already pending.
+        this.db
+          .prepare('INSERT INTO pending_liquidations (id, tx_hash, payload) VALUES (?, ?, ?)')
+          .run(auctionKey(attempt.entry), attempt.hash, stringify(attempt));
+      })
+      .immediate();
+  }
+
+  getPendingLiquidation(entry: AuctionEntry): PendingLiquidation | undefined {
+    const row = this.db
+      .prepare('SELECT payload FROM pending_liquidations WHERE id = ?')
+      .get(auctionKey(entry)) as { payload: string } | undefined;
+    return row && parse<PendingLiquidation>(row.payload);
+  }
+
+  pendingLiquidationEntries(): AuctionEntry[] {
+    const rows = this.db.prepare('SELECT payload FROM pending_liquidations').all() as {
+      payload: string;
+    }[];
+    return rows.map((row) => parse<PendingLiquidation>(row.payload).entry);
+  }
+
+  resolveLiquidation(
+    hash: string,
+    charged: bigint | 'not-included' | undefined,
+    fill?: FilledAuctionEntry
+  ): boolean {
+    return this.db.transaction(() => {
+      const row = this.db
+        .prepare('DELETE FROM pending_liquidations WHERE tx_hash = ? RETURNING payload')
+        .get(hash) as { payload: string } | undefined;
+      if (!row) return false;
+      const { reservedFee, network, entry } = parse<PendingLiquidation>(row.payload);
+      // An included failure also pays fees. Keep the full reservation on malformed
+      // or missing fee data. Only a verified miss frees the entire reservation.
+      if (reservedFee !== undefined) {
+        const actual =
+          charged === 'not-included'
+            ? 0
+            : typeof charged === 'bigint' && charged >= 100n && charged <= BigInt(reservedFee)
+              ? Number(charged)
+              : reservedFee;
+        this.db
+          .prepare('UPDATE liquidation_fees SET spent = spent - ? WHERE id = ?')
+          .run(reservedFee - actual, network + ':' + auctionKey(entry));
+      }
+      if (fill) this.setFilledAuctionEntry(fill);
+      return true;
+    })();
   }
 
   //********** Pending Atomic Claim Table **********//

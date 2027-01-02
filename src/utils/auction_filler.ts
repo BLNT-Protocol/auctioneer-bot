@@ -18,7 +18,8 @@ export interface AtomicBidPlan {
 
 const USDC_SCALAR = 10_000_000;
 
-let validatedConfig: AuctionFillerConfig | undefined;
+// Reuse a validation only within the helper that performed the reads.
+const validatedConfigs = new WeakMap<SorobanHelper, AuctionFillerConfig>();
 
 export class AuctionFillerContract {
   readonly id: string;
@@ -83,6 +84,7 @@ export class AuctionFillerContract {
 export async function loadAndValidateAuctionFiller(
   sorobanHelper: SorobanHelper
 ): Promise<AuctionFillerConfig> {
+  const validatedConfig = validatedConfigs.get(sorobanHelper);
   if (validatedConfig !== undefined) {
     return validatedConfig;
   }
@@ -124,7 +126,7 @@ export async function loadAndValidateAuctionFiller(
   ) {
     throw new Error(`Auction filler ${id} has invalid canonical Comet bindings`);
   }
-  validatedConfig = config;
+  validatedConfigs.set(sorobanHelper, config);
   return config;
 }
 

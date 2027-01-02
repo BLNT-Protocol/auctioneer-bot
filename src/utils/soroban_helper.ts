@@ -26,9 +26,18 @@ import {
   xdr,
 } from '@stellar/stellar-sdk';
 import { Buffer } from 'node:buffer';
+import { FeeBudget, FeeLimitError, inclusionBid } from '../liquidation_fees.js';
+import { MissedLedger, RequoteLiquidation } from '../liquidation_settlement.js';
 import { APP_CONFIG } from './config.js';
 import { bindTransactionToNextLedger, PrepareAuthForLedger } from './ledger_auth.js';
 import { logger } from './logger.js';
+import {
+  activeRpcURL,
+  readLedgerEntries,
+  reportRpcFailure,
+  rpcOptions,
+  trackRpcRequest,
+} from './rpc_source.js';
 import { loadPoolUserV3, loadPoolV3 } from './pool_v3.js';
 
 export interface PoolUserEst {
@@ -42,31 +51,43 @@ export interface ErrorTimeout {
 }
 
 export interface SubmitTransactionOptions {
+  feeBudget?: FeeBudget;
   prepareAuthForLedger?: PrepareAuthForLedger;
+  // Persist a single-ledger attempt before it can reach the network.
+  beforeSend?: (hash: string, ledger: number, fee: number) => void;
+  // Refresh the auction and return the spendable fee balance in stroops.
+  revalidate?: (simulationLedger: number) => Promise<number>;
+  beforeRestore?: (fee: number) => void;
   // Replan once, and only after an unsuccessful simulation (before signing).
   retrySimulation?: (error: ContractErrorType, ledger: number) => Promise<string | undefined>;
 }
 
-// immutable on-chain data, shared across SorobanHelper instances
-const tierTokenCache = new Map<string, string[]>();
-const cometTokenCache = new Map<string, string[]>();
 const I128_MAX = 2n ** 127n - 1n;
 
 export class SorobanHelper {
-  network: Network;
+  readonly network: Readonly<Network>;
   feeLevel: 'high' | 'medium';
+  // An observation must never populate a signing helper's caches.
+  private readonly tierTokenCache = new Map<string, string[]>();
+  private readonly cometTokenCache = new Map<string, string[]>();
   private pool_cache: Map<string, Pool>;
   // cache for pool users keyed by 'poolId + userId'
   private user_cache: Map<string, PoolUser>;
   private oracle_cache: Map<string, PoolOracle>;
 
-  constructor(feeLevel: 'high' | 'medium' = 'medium') {
+  // Only explicitly read-only helpers follow the collector's RPC selection.
+  static forObservation(): SorobanHelper {
+    return new SorobanHelper('medium', 'observation');
+  }
+
+  constructor(
+    feeLevel: 'high' | 'medium' = 'medium',
+    private readonly role: 'primary' | 'observation' = 'primary'
+  ) {
     this.network = {
-      rpc: APP_CONFIG.rpcURL,
+      rpc: role === 'primary' ? APP_CONFIG.rpcURL : activeRpcURL(),
       passphrase: APP_CONFIG.networkPassphrase,
-      opts: {
-        allowHttp: true,
-      },
+      opts: rpcOptions,
     };
     this.feeLevel = feeLevel;
     this.pool_cache = new Map();
@@ -78,10 +99,58 @@ export class SorobanHelper {
     this.feeLevel = feeLevel;
   }
 
+  private requirePrimary(): void {
+    if (
+      this.role !== 'primary' ||
+      this.network.rpc !== APP_CONFIG.rpcURL ||
+      this.network.passphrase !== APP_CONFIG.networkPassphrase
+    ) {
+      throw new Error('Signing and receipt checks require the configured primary RPC');
+    }
+  }
+
+  private signingServer(): rpc.Server {
+    this.requirePrimary();
+    return new rpc.Server(APP_CONFIG.rpcURL, rpcOptions);
+  }
+
+  async verifySigningNetwork(): Promise<void> {
+    const network = await this.signingServer().getNetwork();
+    if (network.passphrase !== APP_CONFIG.networkPassphrase)
+      throw new Error('Primary signing RPC network mismatch');
+  }
+
+  // Check the actual envelope fee, including Soroban resources, at the only
+  // signing site. Callers may impose a lower limit but cannot raise the cap.
+  private signWithinLimit(
+    tx: Transaction,
+    keypair: Keypair,
+    remaining = APP_CONFIG.maxTransactionFee
+  ): void {
+    this.requirePrimary();
+    const limit = Math.min(remaining, APP_CONFIG.maxTransactionFee);
+    const fee = Number(tx.fee);
+    if (
+      !Number.isSafeInteger(limit) ||
+      !Number.isSafeInteger(fee) ||
+      fee < Number(BASE_FEE) ||
+      fee > limit
+    ) {
+      throw new FeeLimitError(
+        `Transaction fee ${tx.fee} outside signing limit of ${limit} stroops`
+      );
+    }
+    tx.sign(keypair);
+  }
+
+  private rpcRequest<T>(request: Promise<T>): Promise<T> {
+    return trackRpcRequest(this.network.rpc, request);
+  }
+
   async loadLatestLedger(): Promise<number> {
     try {
       let stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
-      let ledger = await stellarRpc.getLatestLedger();
+      let ledger = await this.rpcRequest(stellarRpc.getLatestLedger());
       return ledger.sequence;
     } catch (e) {
       logger.error(`Error loading latest ledger: ${e}`);
@@ -127,7 +196,7 @@ export class SorobanHelper {
         return cachedOracle;
       }
       const pool = await this.loadPool(poolId);
-      const oracle = await pool.loadOracle();
+      const oracle = await this.rpcRequest(pool.loadOracle());
       this.oracle_cache.set(poolId, oracle);
       return oracle;
     } catch (e: any) {
@@ -153,7 +222,8 @@ export class SorobanHelper {
   async loadAuction(
     poolId: string,
     userId: string,
-    auctionType: number
+    auctionType: number,
+    simulationLedger?: number
   ): Promise<Auction | undefined> {
     try {
       // backstop auctions (bad debt and interest) are stored under a private key, so they
@@ -161,12 +231,13 @@ export class SorobanHelper {
       if (auctionType !== 0) {
         return await this.simAuction(poolId, userId, auctionType);
       }
-      const stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
       const ledgerKey = AuctionData.ledgerKey(poolId, {
         auct_type: auctionType,
         user: userId,
       });
-      const ledgerData = await stellarRpc.getLedgerEntries(ledgerKey);
+      const ledgerData = await readLedgerEntries(this.network, ledgerKey);
+      if (simulationLedger !== undefined && ledgerData.latestLedger !== simulationLedger)
+        throw new RequoteLiquidation();
       if (ledgerData.entries.length === 0) {
         return undefined;
       }
@@ -177,6 +248,7 @@ export class SorobanHelper {
       );
       return new Auction(userId, auctionType, auctionData);
     } catch (e) {
+      if (e instanceof RequoteLiquidation) throw e;
       logger.error(`Error loading auction for user: ${userId} in pool: ${poolId} Error: ${e}`);
       throw e;
     }
@@ -246,7 +318,7 @@ export class SorobanHelper {
    * so results are cached.
    */
   async loadBackstopTierTokens(poolId: string): Promise<string[]> {
-    const cached = tierTokenCache.get(poolId);
+    const cached = this.tierTokenCache.get(poolId);
     if (cached !== undefined) {
       return cached;
     }
@@ -256,7 +328,7 @@ export class SorobanHelper {
     if (rpc.Api.isSimulationSuccess(result) && result.result?.retval) {
       const poolData = scValToNative(result.result.retval);
       const tokens: string[] = poolData.tiers.map((tier: { token: string }) => tier.token);
-      tierTokenCache.set(poolId, tokens);
+      this.tierTokenCache.set(poolId, tokens);
       return tokens;
     }
     throw new Error(`Failed to load backstop tiers for pool: ${poolId}`);
@@ -266,14 +338,14 @@ export class SorobanHelper {
    * Load the underlying tokens of a Comet LP. Results are cached.
    */
   async loadCometTokens(cometId: string): Promise<string[]> {
-    const cached = cometTokenCache.get(cometId);
+    const cached = this.cometTokenCache.get(cometId);
     if (cached !== undefined) {
       return cached;
     }
     const result = await this.simCall(cometId, 'get_tokens', []);
     if (rpc.Api.isSimulationSuccess(result) && result.result?.retval) {
       const tokens: string[] = scValToNative(result.result.retval);
-      cometTokenCache.set(cometId, tokens);
+      this.cometTokenCache.set(cometId, tokens);
       return tokens;
     }
     throw new Error(`Failed to load comet tokens for: ${cometId}`);
@@ -396,7 +468,7 @@ export class SorobanHelper {
       .addOperation(op)
       .build();
     let stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
-    return await stellarRpc.simulateTransaction(tx);
+    return this.rpcRequest(stellarRpc.simulateTransaction(tx));
   }
 
   /**
@@ -435,7 +507,6 @@ export class SorobanHelper {
     spender: string
   ): Promise<{ expiration_ledger: number; amount: bigint }> {
     try {
-      const stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
       const res: xdr.ScVal[] = [
         xdr.ScVal.scvSymbol('Allowance'),
         xdr.ScVal.scvMap([
@@ -456,7 +527,7 @@ export class SorobanHelper {
           durability: xdr.ContractDataDurability.temporary,
         })
       );
-      const ledgerData = await stellarRpc.getLedgerEntries(ledgerKey);
+      const ledgerData = await readLedgerEntries(this.network, ledgerKey);
 
       if (ledgerData.entries.length !== 1) {
         return {
@@ -501,7 +572,7 @@ export class SorobanHelper {
         .build();
       let stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
 
-      let result = await stellarRpc.simulateTransaction(tx);
+      let result = await this.rpcRequest(stellarRpc.simulateTransaction(tx));
       if (rpc.Api.isSimulationSuccess(result) && result.result?.retval) {
         return scValToNative(result.result.retval);
       } else {
@@ -518,24 +589,34 @@ export class SorobanHelper {
     keypair: Keypair,
     options?: SubmitTransactionOptions
   ): Promise<rpc.Api.GetSuccessfulTransactionResponse & { txHash: string }> {
-    const stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
+    const stellarRpc = this.signingServer();
+    const cap = APP_CONFIG.maxTransactionFee;
+    let budget = options?.feeBudget;
+    if (!budget) {
+      const { sorobanInclusionFee } = await this.rpcRequest(stellarRpc.getFeeStats());
+      const inclusion =
+        this.feeLevel === 'high'
+          ? Math.max(Number(sorobanInclusionFee.p90), APP_CONFIG.highBaseFee ?? 10000)
+          : Math.max(Number(sorobanInclusionFee.p70), APP_CONFIG.baseFee ?? 5000);
+      if (inclusion > cap) throw new FeeLimitError('RPC inclusion fee exceeds transaction cap');
+      budget = { inclusion, remaining: cap };
+    }
+    budget = { ...budget, remaining: Math.min(cap, budget.remaining) };
+    const minimum = budget.minInclusionFee ?? Number(BASE_FEE);
+    if (
+      !Number.isSafeInteger(budget.inclusion) ||
+      !Number.isSafeInteger(minimum) ||
+      minimum < Number(BASE_FEE) ||
+      !Number.isSafeInteger(budget.remaining)
+    ) {
+      throw new FeeLimitError('Invalid inclusion fee or remaining transaction budget');
+    }
+    const inclusion = inclusionBid(budget, 0);
+    let account = await this.rpcRequest(stellarRpc.getAccount(keypair.publicKey()));
 
-    let feeStats = await stellarRpc.getFeeStats();
-    let fee =
-      this.feeLevel === 'high'
-        ? Math.max(
-            parseInt(feeStats.sorobanInclusionFee.p90),
-            APP_CONFIG.highBaseFee ?? 10000
-          ).toString()
-        : Math.max(
-            parseInt(feeStats.sorobanInclusionFee.p70),
-            APP_CONFIG.baseFee ?? 5000
-          ).toString();
-
-    let account = await stellarRpc.getAccount(keypair.publicKey());
     let tx = new TransactionBuilder(account, {
       networkPassphrase: this.network.passphrase,
-      fee: fee,
+      fee: inclusion.toString(),
       timebounds: { minTime: 0, maxTime: Math.floor(Date.now() / 1000) + 5 * 60 * 1000 },
     })
       .addOperation(xdr.Operation.fromXDR(operation, 'base64'))
@@ -544,33 +625,66 @@ export class SorobanHelper {
     logger.info(
       `Attempting to simulate and submit transaction ${Buffer.from(tx.hash()).toString('hex')}: ${tx.toXDR()}`
     );
-    let simResult = await stellarRpc.simulateTransaction(tx);
+    let simResult = await this.rpcRequest(stellarRpc.simulateTransaction(tx));
 
     if (rpc.Api.isSimulationRestore(simResult)) {
       logger.info('Simulation ran into expired entries. Attempting to restore.');
-      account = await stellarRpc.getAccount(keypair.publicKey());
-      const fee = Number(simResult.restorePreamble.minResourceFee) + 1000;
-      const restore_tx = new TransactionBuilder(account, { fee: fee.toString() })
+      account = await this.rpcRequest(stellarRpc.getAccount(keypair.publicKey()));
+      // TransactionBuilder adds the resource fee from the preamble itself.
+      const restoreFee = Math.min(inclusion, 1000);
+      const restore_tx = new TransactionBuilder(account, { fee: restoreFee.toString() })
         .setNetworkPassphrase(this.network.passphrase)
         .setTimeout(0)
         .setSorobanData(simResult.restorePreamble.transactionData.build())
         .addOperation(Operation.restoreFootprint({}))
         .build();
-      restore_tx.sign(keypair);
+      if (options?.revalidate)
+        budget.remaining = Math.min(
+          budget.remaining,
+          await options.revalidate(simResult.latestLedger)
+        );
+      const cost = Number(restore_tx.fee);
+      const afterRestore = {
+        ...budget,
+        remaining: budget.remaining - cost,
+        profit: budget.profit && { ...budget.profit, available: budget.profit.available - cost },
+      };
+      // The restore simulation already estimates resources for the fill. Check
+      // that both fit before spending anything on the separate restore.
+      inclusionBid(afterRestore, Number(simResult.transactionData.build().resourceFee));
+      this.signWithinLimit(restore_tx, keypair, budget.remaining - minimum);
+      options?.beforeRestore?.(cost);
+      budget = afterRestore;
       let restore_result = await this.sendTransaction(restore_tx);
       logger.info(`Successfully restored. Tx Hash: ${restore_result.txHash}`);
-      account = await stellarRpc.getAccount(keypair.publicKey());
+      account = await this.rpcRequest(stellarRpc.getAccount(keypair.publicKey()));
       tx = new TransactionBuilder(account, {
         networkPassphrase: this.network.passphrase,
-        fee: BASE_FEE,
+        fee: inclusionBid(budget, 0).toString(),
         timebounds: { minTime: 0, maxTime: Math.floor(Date.now() / 1000) + 5 * 60 * 1000 },
       })
         .addOperation(xdr.Operation.fromXDR(operation, 'base64'))
         .build();
-      simResult = await stellarRpc.simulateTransaction(tx);
+      simResult = await this.rpcRequest(stellarRpc.simulateTransaction(tx));
+      // The SDK also classifies a restore preamble as a successful simulation.
+      // Never sign a fill that still depends on a second restoration.
+      if (rpc.Api.isSimulationRestore(simResult))
+        throw new FeeLimitError('Simulation still requires restoration after the budgeted restore');
     }
 
     if (rpc.Api.isSimulationSuccess(simResult)) {
+      if (options?.revalidate)
+        budget.remaining = Math.min(
+          budget.remaining,
+          await options.revalidate(simResult.latestLedger)
+        );
+      const resource = Number(simResult.transactionData.build().resourceFee);
+      const bid = inclusionBid(budget, resource);
+      if (bid.toString() !== tx.fee)
+        tx = TransactionBuilder.cloneFrom(tx, { fee: bid.toString() }).build();
+      logger.info(
+        `Transaction fee in stroops: inclusion ${bid}, resources ${resource}, remaining cap ${budget.remaining}`
+      );
       if (options?.prepareAuthForLedger) {
         tx = bindTransactionToNextLedger(
           tx,
@@ -579,15 +693,34 @@ export class SorobanHelper {
           options.prepareAuthForLedger
         );
       }
-      let assembledTx = rpc.assembleTransaction(tx, simResult).build();
-      assembledTx.sign(keypair);
-      return await this.sendTransaction(assembledTx);
+      const assembledTx = rpc.assembleTransaction(tx, simResult).build();
+      if (Number(assembledTx.fee) !== bid + resource)
+        throw new FeeLimitError('Assembled transaction fee differs from simulation');
+      this.signWithinLimit(assembledTx, keypair, budget.remaining);
+      if (options?.beforeSend) {
+        const bounds = assembledTx.ledgerBounds;
+        if (
+          !bounds ||
+          bounds.minLedger !== simResult.latestLedger + 1 ||
+          bounds.maxLedger !== bounds.minLedger + 1
+        ) {
+          throw new Error('Expected single-ledger liquidation bounds');
+        }
+        options.beforeSend(
+          Buffer.from(assembledTx.hash()).toString('hex'),
+          bounds.minLedger,
+          Number(assembledTx.fee)
+        );
+      }
+      return await this.sendTransaction(assembledTx, !!options?.beforeSend);
     } else {
       const error = parseError(simResult);
       const replacement = await options?.retrySimulation?.(error.type, simResult.latestLedger);
       if (replacement) {
         return this.submitTransaction(replacement, keypair, {
-          prepareAuthForLedger: options?.prepareAuthForLedger,
+          ...options,
+          feeBudget: budget,
+          retrySimulation: undefined,
         });
       }
       logger.error(`Tx failed to simulate: ${ContractErrorType[error.type]}`);
@@ -604,12 +737,12 @@ export class SorobanHelper {
     operation: xdr.Operation,
     keypair: Keypair
   ): Promise<rpc.Api.GetSuccessfulTransactionResponse & { txHash: string }> {
-    const stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
+    const stellarRpc = this.signingServer();
     const fee =
       this.feeLevel === 'high'
         ? (APP_CONFIG.highBaseFee ?? 10000).toString()
         : (APP_CONFIG.baseFee ?? 5000).toString();
-    const account = await stellarRpc.getAccount(keypair.publicKey());
+    const account = await this.rpcRequest(stellarRpc.getAccount(keypair.publicKey()));
     const tx = new TransactionBuilder(account, {
       networkPassphrase: this.network.passphrase,
       fee: fee,
@@ -617,39 +750,56 @@ export class SorobanHelper {
     })
       .addOperation(operation)
       .build();
-    tx.sign(keypair);
+    this.signWithinLimit(tx, keypair);
     logger.info(
       `Submitting classic transaction ${Buffer.from(tx.hash()).toString('hex')}: ${tx.toXDR()}`
     );
     return await this.sendTransaction(tx);
   }
 
+  async lookupTransaction(hash: string, target: number): Promise<rpc.Api.GetTransactionResponse> {
+    const result = await this.rpcRequest(this.signingServer().getTransaction(hash));
+    if (result.status === 'NOT_FOUND' && result.oldestLedger > target)
+      reportRpcFailure(this.network.rpc);
+    return result;
+  }
+
   private async sendTransaction(
-    transaction: Transaction
+    transaction: Transaction,
+    tracked = false
   ): Promise<rpc.Api.GetSuccessfulTransactionResponse & { txHash: string }> {
     logger.info(`Submitting transaction: ${Buffer.from(transaction.hash()).toString('hex')}`);
-    const stellarRpc = new rpc.Server(this.network.rpc, this.network.opts);
-    let txResponse = await stellarRpc.sendTransaction(transaction);
-    if (txResponse.status === 'TRY_AGAIN_LATER') {
+    const stellarRpc = this.signingServer();
+    let txResponse = await this.rpcRequest(stellarRpc.sendTransaction(transaction));
+    if (!tracked && txResponse.status === 'TRY_AGAIN_LATER') {
       await new Promise((resolve) => setTimeout(resolve, 4000));
-      txResponse = await stellarRpc.sendTransaction(transaction);
+      txResponse = await this.rpcRequest(stellarRpc.sendTransaction(transaction));
     }
     let submitStartTime = Date.now();
 
-    if (txResponse.status !== 'PENDING') {
+    const hash = Buffer.from(transaction.hash()).toString('hex');
+    if (tracked && txResponse.hash !== hash)
+      throw new Error('RPC returned a different transaction hash');
+    if (txResponse.status !== 'PENDING' && !(tracked && txResponse.status === 'DUPLICATE')) {
+      if (tracked) logger.warn(`Liquidation submission status ${txResponse.status}: ${hash}`);
       const error = parseError(txResponse);
       logger.error(
         `Transaction failed to send: Tx Hash: ${txResponse.hash} Error Result XDR: ${txResponse.errorResult?.toXDR('base64')} Parsed Error: ${ContractErrorType[error.type]}`
       );
       throw error;
     }
-    let get_tx_response = await stellarRpc.getTransaction(txResponse.hash);
+    let get_tx_response = await this.rpcRequest(stellarRpc.getTransaction(txResponse.hash));
     while (get_tx_response.status === 'NOT_FOUND' && Date.now() - submitStartTime < 12000) {
+      if (tracked && get_tx_response.latestLedger >= transaction.ledgerBounds!.minLedger) break;
       await new Promise((resolve) => setTimeout(resolve, 500));
-      get_tx_response = await stellarRpc.getTransaction(txResponse.hash);
+      get_tx_response = await this.rpcRequest(stellarRpc.getTransaction(txResponse.hash));
     }
 
+    if (tracked && get_tx_response.txHash !== hash)
+      throw new Error('RPC returned a different receipt');
     if (get_tx_response.status === 'NOT_FOUND') {
+      if (tracked && get_tx_response.latestLedger >= transaction.ledgerBounds!.minLedger)
+        throw new MissedLedger(get_tx_response);
       logger.error(`Transaction not found: ${txResponse.hash}`);
       throw new Error('Transaction not found');
     }
