@@ -1,7 +1,7 @@
 import { Keypair } from '@stellar/stellar-sdk';
 import { readFileSync } from 'fs';
 import { parse } from './json.js';
-import { NotificationLevel } from './notifier.js';
+import { NotificationLevel } from './notification_level.js';
 
 export enum PriceSourceType {
   BINANCE = 'binance',
@@ -45,9 +45,22 @@ export interface PoolConfig {
   supportedLot: string[];
 }
 
+export interface LiquidationFees {
+  profitBps: number;
+  slippageBps?: number;
+  unwindFeeReserve?: number;
+  minInclusionFee?: number;
+  maxInclusionFee: number;
+  maxTransactionFee: number;
+  maxAuctionFee?: number;
+}
+
 export interface AppConfig {
   name: string;
   rpcURL: string;
+  fallbackRpcURLs?: string[];
+  maxTransactionFee: number;
+  liquidationFees?: LiquidationFees;
   networkPassphrase: string;
   backstopAddress: string;
   usdcAddress: string;
@@ -78,6 +91,7 @@ export interface AppConfig {
   baseFee: number | undefined;
 }
 
+const DEFAULT_MAX_TRANSACTION_FEE = 1_000_000;
 let APP_CONFIG: AppConfig;
 if (process.env.NODE_ENV !== 'test') {
   APP_CONFIG = parse<AppConfig>(readFileSync('./data/config.json', 'utf-8'));
@@ -88,6 +102,40 @@ if (process.env.NODE_ENV !== 'test') {
 }
 
 export { APP_CONFIG };
+
+function validRpcURL(value: unknown): boolean {
+  if (typeof value !== 'string' || !URL.canParse(value)) return false;
+  const url = new URL(value);
+  return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.hash;
+}
+
+function validLiquidationFees(fees: LiquidationFees, globalCap: number): boolean {
+  return (
+    !!fees &&
+    Number.isSafeInteger(fees.profitBps) &&
+    fees.profitBps > 0 &&
+    fees.profitBps <= 10000 &&
+    (fees.slippageBps === undefined ||
+      (validFee(fees.slippageBps, 0) && fees.slippageBps < 10000)) &&
+    (fees.unwindFeeReserve === undefined || validFee(fees.unwindFeeReserve, 0)) &&
+    (fees.maxAuctionFee === undefined ||
+      validFee(fees.maxAuctionFee, fees.minInclusionFee ?? 100)) &&
+    validFee(fees.maxInclusionFee, 100) &&
+    (fees.minInclusionFee === undefined ||
+      (validFee(fees.minInclusionFee, 100) &&
+        fees.minInclusionFee <= Math.min(globalCap, fees.maxInclusionFee))) &&
+    validFee(fees.maxTransactionFee, fees.maxInclusionFee)
+  );
+}
+
+function validFee(value: unknown, minimum: number): boolean {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= minimum &&
+    value <= 0xffffffff
+  );
+}
 
 export function validateAppConfig(config: any): boolean {
   if (typeof config !== 'object' || config === null) {
@@ -108,7 +156,12 @@ export function validateAppConfig(config: any): boolean {
 
   if (
     typeof config.name !== 'string' ||
-    typeof config.rpcURL !== 'string' ||
+    !validRpcURL(config.rpcURL) ||
+    (config.fallbackRpcURLs !== undefined &&
+      (!Array.isArray(config.fallbackRpcURLs) ||
+        !config.fallbackRpcURLs.every(validRpcURL) ||
+        new Set([config.rpcURL, ...config.fallbackRpcURLs]).size !==
+          config.fallbackRpcURLs.length + 1)) ||
     typeof config.networkPassphrase !== 'string' ||
     typeof config.backstopAddress !== 'string' ||
     typeof config.usdcAddress !== 'string' ||
@@ -129,8 +182,14 @@ export function validateAppConfig(config: any): boolean {
     (config.profits !== undefined && !Array.isArray(config.profits)) ||
     (config.slackWebhook !== undefined && typeof config.slackWebhook !== 'string') ||
     (config.discordWebhook !== undefined && typeof config.discordWebhook !== 'string') ||
-    (config.highBaseFee !== undefined && typeof config.highBaseFee !== 'number') ||
-    (config.baseFee !== undefined && typeof config.baseFee !== 'number')
+    (config.maxTransactionFee !== undefined && !validFee(config.maxTransactionFee, 100)) ||
+    (config.liquidationFees !== undefined &&
+      !validLiquidationFees(
+        config.liquidationFees,
+        config.maxTransactionFee ?? DEFAULT_MAX_TRANSACTION_FEE
+      )) ||
+    (config.highBaseFee !== undefined && !validFee(config.highBaseFee, 0)) ||
+    (config.baseFee !== undefined && !validFee(config.baseFee, 0))
   ) {
     console.log('Invalid app config');
     return false;
@@ -140,6 +199,7 @@ export function validateAppConfig(config: any): boolean {
   config.fillerKeypair = Keypair.fromSecret(config.fillerKeypair);
   config.slippage = config.slippage ?? 0.01;
   config.minInterestValue = config.minInterestValue ?? 20;
+  config.maxTransactionFee ??= DEFAULT_MAX_TRANSACTION_FEE;
 
   return (
     config.pools.every(validatePoolConfig) &&

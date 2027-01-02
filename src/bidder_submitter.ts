@@ -1,16 +1,20 @@
 import type { rpc } from '@stellar/stellar-sdk';
 import { Auction, ContractError, PoolContractV2, ScaledAuction } from '@blnt-protocol/blnt-sdk';
 import {
+  checkLiquidationTarget,
+  liquidationFeeBalance,
   liquidationOptions,
+  MissedLedger,
   RequoteLiquidation,
   liquidationState,
   STALE_LIQUIDATION_AGE,
   ZERO_BID_AGE,
 } from './liquidation_settlement.js';
-import { calculateAuctionFill } from './auction.js';
+import { FeeLimitError, liquidationBudget } from './liquidation_fees.js';
+import { AuctionFill, calculateAuctionFill } from './auction.js';
 import { prepareInterestBid } from './bid_token.js';
-import { getFillerAvailableBalances, managePositions } from './filler.js';
-import { APP_CONFIG } from './utils/config.js';
+import { canFillerBid, getFillerAvailableBalances, managePositions } from './filler.js';
+import { APP_CONFIG, PoolConfig } from './utils/config.js';
 import {
   AuctioneerDatabase,
   AuctionEntry,
@@ -34,7 +38,7 @@ import {
   sendNotification,
   NotificationLevel,
 } from './utils/notifier.js';
-import { SorobanHelper } from './utils/soroban_helper.js';
+import { SorobanHelper, SubmitTransactionOptions } from './utils/soroban_helper.js';
 import { SubmissionQueue } from './utils/submission_queue.js';
 
 export type BidderSubmission = AuctionBid | FillerUnwind;
@@ -52,6 +56,7 @@ export interface AuctionBid extends BaseBidderSubmission {
   type: BidderSubmissionType.BID;
   auctionEntry: AuctionEntry;
   reconcileOnly?: boolean;
+  expiredLedger?: number;
 }
 
 export interface FillerUnwind extends BaseBidderSubmission {
@@ -232,7 +237,7 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
     if (attempt) {
       if (result.ledger !== attempt.ledger || result.txHash !== attempt.hash)
         throw new Error('Liquidation receipt does not match the signed transaction');
-      if (!this.db.resolveLiquidation(attempt.hash, record)) return;
+      if (!this.db.resolveLiquidation(attempt.hash, result.resultXdr?.feeCharged, record)) return;
     } else {
       this.db.setFilledAuctionEntry(record);
     }
@@ -262,7 +267,11 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
     logger.info(logMessage);
   }
 
-  private async reconcile(helper: SorobanHelper, attempt: PendingLiquidation): Promise<void> {
+  private async reconcile(
+    helper: SorobanHelper,
+    attempt: PendingLiquidation,
+    missed?: rpc.Api.GetMissingTransactionResponse
+  ): Promise<void> {
     const { entry, hash, ledger } = attempt;
     if (
       entry.filler !== APP_CONFIG.fillerKeypair.publicKey() ||
@@ -271,7 +280,7 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
     ) {
       throw new Error('Liquidation network, filler or pool configuration changed');
     }
-    const result = await helper.lookupTransaction(hash);
+    const result = missed ?? (await helper.lookupTransaction(hash, ledger));
     if (result.txHash !== hash) throw new Error('Mismatched liquidation receipt');
     if (result.status === 'SUCCESS') {
       await this.recordFill(
@@ -284,30 +293,120 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
       );
     } else {
       if (result.status === 'NOT_FOUND') {
-        if (result.latestLedger < ledger) return;
-        if (!(result.oldestLedger <= ledger && ledger <= result.latestLedger))
-          throw new Error('Target ledger outside RPC history');
+        if (
+          !Number.isSafeInteger(result.latestLedger) ||
+          !Number.isSafeInteger(result.oldestLedger) ||
+          result.oldestLedger < 1 ||
+          result.oldestLedger > result.latestLedger
+        )
+          throw new Error('Invalid RPC history bounds');
+        if (result.latestLedger < ledger) {
+          logger.info(
+            `Liquidation awaiting RPC ledger ${ledger}, provider at ${result.latestLedger}: ${hash}`
+          );
+          return;
+        }
+        if (result.oldestLedger > ledger) throw new Error('Target ledger outside RPC history');
       } else if (result.status !== 'FAILED' || result.ledger !== ledger) {
         throw new Error('Unexpected liquidation receipt');
       }
       const current = await helper.loadAuction(entry.pool_id, entry.user_id, entry.auction_type);
       const state = liquidationState(attempt.data, current?.data);
       const outcome = result.status === 'FAILED' ? 'execution failed' : 'expired without inclusion';
-      if (this.db.resolveLiquidation(hash)) {
+      const charged = result.status === 'FAILED' ? result.resultXdr?.feeCharged : 'not-included';
+      if (this.db.resolveLiquidation(hash, charged)) {
         if (result.status === 'FAILED' && state === 'unchanged') {
           this.deferLiquidation(entry, ledger);
         }
         logger.warn(
           `Liquidation ${outcome}, auction ${state}: ${hash} (target ${ledger}, pool ${entry.pool_id}, user ${entry.user_id})`
         );
+        if (result.status === 'NOT_FOUND' && (state === 'unchanged' || state === 'partial fill')) {
+          const reason =
+            state === 'partial fill'
+              ? 'competing fill observed'
+              : missed
+                ? 'possible inclusion contention after RPC acceptance'
+                : 'inclusion cause unknown';
+          logger.info(`Liquidation ${auctionKey(entry)}: ${reason}`);
+          // Go through the serialized signer queue with fresh balances, fees and
+          // auction state. Never reuse the signed envelope or revive a removed job.
+          const live = this.db.getAuctionEntry(entry.pool_id, entry.user_id, entry.auction_type);
+          if (live?.start_block === entry.start_block && live.filler === entry.filler) {
+            this.addSubmission(
+              { type: BidderSubmissionType.BID, auctionEntry: live, expiredLedger: ledger },
+              0
+            );
+          }
+        }
       }
     }
     this.reconciliationAlerts.delete(hash);
   }
 
+  private async liquidationSubmission(
+    helper: SorobanHelper,
+    config: PoolConfig,
+    entry: AuctionEntry,
+    auction: Auction,
+    fill: AuctionFill,
+    nextLedger: number,
+    onPending: (attempt: PendingLiquidation) => void
+  ): Promise<SubmitTransactionOptions> {
+    const { networkPassphrase: network, liquidationFees: policy } = APP_CONFIG;
+    const options = liquidationOptions(helper, config, auction, fill.requests, nextLedger);
+    let spent = 0;
+    if (policy) {
+      const pool = await helper.loadPool(entry.pool_id);
+      const oracle = await helper.loadPoolOracle(entry.pool_id);
+      const prior = this.db.liquidationSpent(entry, network);
+      spent = prior;
+      const quote = () =>
+        liquidationBudget(policy, fill, auction, pool, oracle, this.db, network, prior);
+      const budget = quote();
+      options.feeBudget = budget;
+      options.revalidate = async (ledger) => {
+        // Restores also spend fees, before the final authorization check.
+        checkLiquidationTarget(auction, nextLedger, ledger + 1);
+        const [current, balance] = await Promise.all([
+          helper.loadAuction(entry.pool_id, entry.user_id, entry.auction_type, ledger),
+          liquidationFeeBalance(helper, fill.requests),
+        ]);
+        if (liquidationState(auction.data, current?.data) !== 'unchanged')
+          throw new RequoteLiquidation();
+        // Recheck freshness and any price updates after the last RPC call.
+        // The helper accounts for restores since the initial quote separately.
+        if (quote().profit.available < budget.profit.available) throw new RequoteLiquidation();
+        return balance;
+      };
+      options.beforeRestore = (fee) => {
+        // A restore is a separate transaction without a single-ledger expiry.
+        // Keep its entire signed fee charged even if the response is lost.
+        this.db.reserveLiquidationFee(entry, network, spent, fee);
+        spent += fee;
+      };
+    }
+    options.beforeSend = (hash, ledger, fee) => {
+      const { percent, block, bidValue, lotValue } = fill;
+      const attempt = {
+        entry,
+        hash,
+        ledger,
+        network,
+        data: auction.data,
+        fill: { percent, block, bidValue, lotValue },
+        reservedFee: policy ? fee : undefined,
+      };
+      this.db.savePendingLiquidation(attempt, spent);
+      onPending(attempt);
+    };
+    return options;
+  }
+
   // @dev: Return true to acknowledge the submission, or false to retry
   async submit(submission: BidderSubmission): Promise<boolean> {
-    let sorobanHelper = new SorobanHelper();
+    // Reprice from the primary, independent of the RPC that suggested the bid.
+    const sorobanHelper = new SorobanHelper();
 
     switch (submission.type) {
       case BidderSubmissionType.BID:
@@ -349,8 +448,17 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
       stage = 'auction lookup';
       logger.info(`Submitting bid for auction ${stringify(auctionBid.auctionEntry, 2)}`);
       ledger = await sorobanHelper.loadLatestLedger();
+      if (auctionBid.expiredLedger !== undefined && ledger < auctionBid.expiredLedger) {
+        logger.warn(
+          `Lagging RPC at ${ledger} cannot reprice past target ${auctionBid.expiredLedger}`
+        );
+        return true;
+      }
       if (this.isDeferred(entry, ledger)) return true;
       const nextLedger = ledger + 1;
+      // Wait for the primary to cover creation before treating a missing
+      // auction as deleted, including after a primary restart.
+      if (entry.start_block > nextLedger) return true;
 
       const auction = await sorobanHelper.loadAuction(
         entry.pool_id,
@@ -358,10 +466,7 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
         entry.auction_type
       );
 
-      if (
-        entry.auction_type === AuctionType.Liquidation &&
-        auction?.data.block !== entry.start_block
-      ) {
+      if (auction?.data.block !== entry.start_block) {
         // Discard only the queued instance. A replacement may already be tracked.
         this.db.deleteAuctionEntry(
           entry.pool_id,
@@ -371,7 +476,11 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
         );
         return true;
       }
-      if (auction === undefined) {
+      if (
+        entry.filler !== APP_CONFIG.fillerKeypair.publicKey() ||
+        !canFillerBid(entry.pool_id, auction.data)
+      ) {
+        logger.warn(`Skipping unapproved auction for ${entry.pool_id} / ${entry.user_id}`);
         return true;
       }
 
@@ -403,10 +512,6 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
         }
         // Wait for both simulation and execution to agree on an empty bid.
         if (age === ZERO_BID_AGE - 1) return true;
-        if (entry.filler !== APP_CONFIG.fillerKeypair.publicKey()) {
-          logger.warn(`Skipping liquidation queued for a different filler in ${entry.pool_id}`);
-          return true;
-        }
       }
 
       stage = 'pricing';
@@ -421,8 +526,22 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
       if (nextLedger >= fill.block) {
         const pool = new PoolContractV2(auctionBid.auctionEntry.pool_id);
         const est_profit = fill.lotValue - fill.bidValue;
+        const liquidation =
+          entry.auction_type === AuctionType.Liquidation
+            ? await this.liquidationSubmission(
+                sorobanHelper,
+                poolConfig,
+                entry,
+                auction,
+                fill,
+                nextLedger,
+                (attempt) => {
+                  signed = attempt;
+                }
+              )
+            : undefined;
         // include high inclusion fee if the estimated profit is over $10
-        if (est_profit > 10) {
+        if (!liquidation?.feeBudget && est_profit > 10) {
           // this object gets recreated every time, so no need to reset the fee level
           sorobanHelper.setFeeLevel('high');
         }
@@ -510,30 +629,7 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
                   );
                 },
               }
-            : entry.auction_type === AuctionType.Liquidation
-              ? {
-                  ...liquidationOptions(
-                    sorobanHelper,
-                    poolConfig,
-                    auction,
-                    fill.requests,
-                    nextLedger
-                  ),
-                  beforeSend: (hash, target) => {
-                    const { percent, block, bidValue, lotValue } = fill;
-                    const attempt = {
-                      entry,
-                      hash,
-                      ledger: target,
-                      network: APP_CONFIG.networkPassphrase,
-                      data: auction.data,
-                      fill: { percent, block, bidValue, lotValue },
-                    };
-                    this.db.savePendingLiquidation(attempt);
-                    signed = attempt;
-                  },
-                }
-              : undefined
+            : liquidation
         );
         await this.recordFill(entry, auction, fill, result, pendingClaim, signed);
         return true;
@@ -550,6 +646,17 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
       return true;
     } catch (e: any) {
       if (signed) {
+        if (e instanceof MissedLedger) {
+          try {
+            await this.reconcile(sorobanHelper, signed, e.receipt);
+            return true;
+          } catch (error) {
+            logger.warn(
+              `Could not verify liquidation expiry for ${signed.hash}`,
+              serializeError(error)
+            );
+          }
+        }
         // A failed send or poll does not establish whether this fill executed.
         logger.warn(
           `Liquidation awaiting reconciliation: ${signed.hash} at ledger ${signed.ledger}`,
@@ -558,6 +665,11 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
         return true;
       }
       if (e instanceof RequoteLiquidation) return true;
+      if (e instanceof FeeLimitError && entry.auction_type === AuctionType.Liquidation) {
+        logger.warn(`Liquidation fee cap reached for ${auctionKey(entry)}: ${e.message}`);
+        this.deferLiquidation(entry, ledger);
+        return true;
+      }
       if (quoted && e instanceof ContractError) {
         // A concurrent fill can invalidate the simulation. Reprice the remainder
         // on the next ledger instead of deferring the new amounts.

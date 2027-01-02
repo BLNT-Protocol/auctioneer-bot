@@ -9,8 +9,9 @@ import {
   ReserveData,
   ReserveV2,
 } from '@blnt-protocol/blnt-sdk';
-import { Address, rpc, scValToNative, xdr } from '@stellar/stellar-sdk';
+import { Address, scValToNative, xdr } from '@stellar/stellar-sdk';
 import { Buffer } from 'node:buffer';
+import { readLedgerEntries } from './rpc_source.js';
 
 /**
  * Loaders for BLNT v3 pools.
@@ -25,7 +26,6 @@ import { Buffer } from 'node:buffer';
  * Load a v3 pool's metadata, ignoring any instance storage keys that are not needed.
  */
 export async function loadPoolMetadataV3(network: Network, poolId: string): Promise<PoolMetadata> {
-  const stellarRpc = new rpc.Server(network.rpc, network.opts);
   const contractAddress = Address.fromString(poolId).toScAddress();
   const instanceKey = xdr.LedgerKey.contractData(
     new xdr.LedgerKeyContractData({
@@ -48,7 +48,7 @@ export async function loadPoolMetadataV3(network: Network, poolId: string): Prom
   let backstop: string | undefined;
   let poolConfig: PoolConfig | undefined;
   let reserveList: string[] | undefined;
-  const entries = await stellarRpc.getLedgerEntries(instanceKey, reserveListKey);
+  const entries = await readLedgerEntries(network, instanceKey, reserveListKey);
   for (const entry of entries.entries ?? []) {
     const contractData = xdr.expectUnionVariant(entry.val, 'contractData').contractData;
     const key = contractData.key;
@@ -114,7 +114,6 @@ export async function loadPoolMetadataV3(network: Network, poolId: string): Prom
 export async function loadPoolV3(network: Network, poolId: string): Promise<PoolV2> {
   const metadata = await loadPoolMetadataV3(network, poolId);
   const timestamp = Math.floor(Date.now() / 1000);
-  const stellarRpc = new rpc.Server(network.rpc, network.opts);
 
   const ledgerKeys: xdr.LedgerKey[] = [];
   for (const assetId of metadata.reserveList) {
@@ -123,7 +122,7 @@ export async function loadPoolV3(network: Network, poolId: string): Promise<Pool
       ReserveData.ledgerKey(poolId, assetId)
     );
   }
-  const entries = await stellarRpc.getLedgerEntries(...ledgerKeys);
+  const entries = await readLedgerEntries(network, ...ledgerKeys);
   const configs = new Map<string, ReserveConfigV2>();
   const datas = new Map<string, ReserveData>();
   for (const entry of entries.entries) {
@@ -176,8 +175,7 @@ export async function loadPoolUserV3(
   poolId: string,
   userId: string
 ): Promise<PoolUser> {
-  const stellarRpc = new rpc.Server(network.rpc, network.opts);
-  const entries = await stellarRpc.getLedgerEntries(Positions.ledgerKey(poolId, userId));
+  const entries = await readLedgerEntries(network, Positions.ledgerKey(poolId, userId));
   const positions =
     entries.entries.length > 0
       ? Positions.fromLedgerEntryData(entries.entries[0].val)

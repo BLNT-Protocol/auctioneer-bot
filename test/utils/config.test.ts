@@ -74,10 +74,44 @@ describe('validateAppConfig', () => {
     expect(validateAppConfig(config)).toBe(true);
     expect(config.slippage).toEqual(0.01);
     expect(config.minInterestValue).toEqual(20);
+    expect(config.maxTransactionFee).toBe(1_000_000);
+  });
+
+  it('validates the mandatory transaction ceiling and both configured fee levels', () => {
+    for (const maxTransactionFee of [null, 0, 99, 100.1, Infinity, '1000', 2 ** 32]) {
+      expect(validateAppConfig({ ...buildConfig(), maxTransactionFee })).toBe(false);
+    }
+    for (const fee of [-1, 1.2, NaN, 2 ** 32]) {
+      expect(validateAppConfig({ ...buildConfig(), baseFee: fee })).toBe(false);
+      expect(validateAppConfig({ ...buildConfig(), highBaseFee: fee })).toBe(false);
+    }
+    const config = { ...buildConfig(), maxTransactionFee: 20000 };
+    expect(validateAppConfig(config)).toBe(true);
+    expect(config.maxTransactionFee).toBe(20000);
+  });
+
+  it('keeps the liquidation minimum subject to the transaction and auction limits', () => {
+    const fees = {
+      profitBps: 8500,
+      maxAuctionFee: 250000,
+      maxInclusionFee: 50000,
+      maxTransactionFee: 200000,
+    };
+    const config = (minInclusionFee: unknown) => ({
+      ...buildConfig(),
+      liquidationFees: { ...fees, minInclusionFee },
+    });
+    expect(validateAppConfig(config(50000))).toBe(true);
+    for (const value of [null, 99, 100.5, '15000', 50001]) {
+      expect(validateAppConfig(config(value))).toBe(false);
+    }
+    expect(validateAppConfig({ ...config(25001), maxTransactionFee: 25000 })).toBe(false);
   });
 
   it('should return true for valid config with optional fields', () => {
     const config = buildConfig();
+    config.fallbackRpcURLs = ['https://rpc.example.com'];
+    config.liquidationFees = { profitBps: 50, maxInclusionFee: 50000, maxTransactionFee: 200000 };
     config.highBaseFee = 10000;
     config.baseFee = 5000;
     config.slippage = 0.02;
@@ -85,6 +119,60 @@ describe('validateAppConfig', () => {
     expect(validateAppConfig(config)).toBe(true);
     expect(config.slippage).toEqual(0.02);
     expect(config.minInterestValue).toEqual(50);
+  });
+
+  it('can initialize notifications before the collector loads the config directly', () => {
+    const config = { ...buildConfig(), notificationLevel: 'med' };
+    const originalEnv = process.env.NODE_ENV;
+    try {
+      process.env.NODE_ENV = 'production';
+      jest.isolateModules(() => {
+        jest.doMock('fs', () => ({
+          ...jest.requireActual('fs'),
+          readFileSync: () => JSON.stringify(config),
+        }));
+        jest.doMock('../../src/utils/logger', () => ({ logger: {} }));
+        const { NotificationLevel } = require('../../src/utils/notifier');
+        const { APP_CONFIG } = require('../../src/utils/config');
+        expect(APP_CONFIG.notificationLevel).toBe(NotificationLevel.MED);
+      });
+    } finally {
+      process.env.NODE_ENV = originalEnv;
+      jest.dontMock('../../src/utils/logger');
+      jest.dontMock('fs');
+    }
+  });
+
+  it('rejects invalid RPC providers and incomplete or unsafe fee bounds', () => {
+    for (const urls of [
+      ['http://localhost'],
+      [''],
+      ['file:///tmp/x'],
+      [false],
+      'https://example.com',
+    ]) {
+      expect(validateAppConfig({ ...buildConfig(), fallbackRpcURLs: urls })).toBe(false);
+    }
+    const valid = { profitBps: 100, maxInclusionFee: 5000, maxTransactionFee: 10000 };
+    for (const fees of [
+      null,
+      {},
+      { ...valid, profitBps: 10001 },
+      { ...valid, profitBps: -1 },
+      { ...valid, profitBps: 0 },
+      { ...valid, slippageBps: -1 },
+      { ...valid, slippageBps: 10000 },
+      { ...valid, unwindFeeReserve: -1 },
+      { ...valid, unwindFeeReserve: 0.5 },
+      { ...valid, minInclusionFee: 500, maxAuctionFee: 499 },
+      { ...valid, maxAuctionFee: 2 ** 32 },
+      { ...valid, maxInclusionFee: 100.5 },
+      { ...valid, maxInclusionFee: 99 },
+      { ...valid, maxTransactionFee: 4999 },
+      { ...valid, maxTransactionFee: 2 ** 32 },
+    ]) {
+      expect(validateAppConfig({ ...buildConfig(), liquidationFees: fees })).toBe(false);
+    }
   });
 
   it('should require complete deployment bindings when the auction filler is configured', () => {

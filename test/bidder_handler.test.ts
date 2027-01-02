@@ -71,7 +71,9 @@ describe('BidderHandler', () => {
     jest.resetAllMocks();
     db = inMemoryAuctioneerDb();
     mockedBidderSubmitter = new BidderSubmitter(db) as jest.Mocked<BidderSubmitter>;
-    bidderHandler = new BidderHandler(db, mockedBidderSubmitter, mockedSorobanHelper);
+    jest.mocked(SorobanHelper).mockImplementation(() => mockedSorobanHelper);
+    jest.mocked(SorobanHelper.forObservation).mockReturnValue(mockedSorobanHelper);
+    bidderHandler = new BidderHandler(db, mockedBidderSubmitter);
   });
 
   describe('liquidation progress alerts', () => {
@@ -99,6 +101,50 @@ describe('BidderHandler', () => {
       db.setAuctionEntry(entry);
       mockedSorobanHelper.loadAuction.mockResolvedValue(live(800));
       mockedBidderSubmitter.containsAuction.mockReturnValue(true);
+    });
+
+    it('keeps a future observation out of the persisted quote and queues a due primary bid', async () => {
+      const observer = { loadAuction: jest.fn().mockResolvedValue(live(5000)) };
+      jest
+        .mocked(SorobanHelper.forObservation)
+        .mockReturnValue(observer as unknown as SorobanHelper);
+      mockedBidderSubmitter.containsAuction.mockReturnValue(false);
+      mockedCalcAuctionFill.mockResolvedValue({
+        block: 1001,
+        percent: 100,
+        lotValue: 101,
+        bidValue: 100,
+        requests: [],
+      });
+      await tick(1000);
+      expect(observer.loadAuction).toHaveBeenCalledTimes(1);
+      expect(mockedCalcAuctionFill).toHaveBeenCalledWith(
+        APP_CONFIG.pools[0],
+        live(800),
+        1001,
+        mockedSorobanHelper,
+        db
+      );
+      const saved = db.getAuctionEntry(entry.pool_id, entry.user_id, entry.auction_type);
+      expect(saved).toEqual({ ...entry, fill_block: 1001, updated: 1000 });
+      expect(mockedBidderSubmitter.addSubmission).toHaveBeenCalledWith(
+        { type: BidderSubmissionType.BID, auctionEntry: saved },
+        10
+      );
+    });
+
+    it('leaves the schedule intact when only the monitor can load the auction', async () => {
+      const observer = { loadAuction: jest.fn().mockResolvedValue(live(800)) };
+      jest
+        .mocked(SorobanHelper.forObservation)
+        .mockReturnValue(observer as unknown as SorobanHelper);
+      mockedBidderSubmitter.containsAuction.mockReturnValue(false);
+      mockedSorobanHelper.loadAuction.mockRejectedValue(new Error('primary unavailable'));
+      await tick(1000);
+      expect(observer.loadAuction).toHaveBeenCalledTimes(1);
+      expect(db.getAuctionEntry(entry.pool_id, entry.user_id, entry.auction_type)).toEqual(entry);
+      expect(mockedCalcAuctionFill).not.toHaveBeenCalled();
+      expect(mockedBidderSubmitter.addSubmission).not.toHaveBeenCalled();
     });
 
     it('continues through queued and deferred bids and resets after a partial fill', async () => {

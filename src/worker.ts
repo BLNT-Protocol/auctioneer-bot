@@ -18,6 +18,7 @@ async function main() {
       try {
         const timer = Date.now();
         logger.info(`Processing: ${message?.data}`);
+        // Worker scans determine the assets and amounts submitted for signing.
         const sorobanHelper = new SorobanHelper();
         const eventHandler = new WorkHandler(db, submissionQueue, oracleHistory, sorobanHelper);
         const latestLedger = await sorobanHelper.loadLatestLedger();

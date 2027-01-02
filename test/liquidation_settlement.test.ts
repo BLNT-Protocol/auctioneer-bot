@@ -7,7 +7,11 @@ import {
   ReserveConfigV2,
 } from '@blnt-protocol/blnt-sdk';
 import { Keypair, Networks, scValToNative, xdr } from '@stellar/stellar-sdk';
-import { liquidationOptions, RequoteLiquidation } from '../src/liquidation_settlement';
+import {
+  liquidationFeeBalance,
+  liquidationOptions,
+  RequoteLiquidation,
+} from '../src/liquidation_settlement';
 import { PoolConfig } from '../src/utils/config';
 import { SorobanHelper } from '../src/utils/soroban_helper';
 import {
@@ -93,6 +97,22 @@ function fixture() {
 }
 
 describe('V3 liquidation settlement', () => {
+  it('keeps XLM for the balance floor, temporary supply, repayments and collateral', async () => {
+    const { helper, balances, requests } = fixture();
+    requests.push({ address: XLM, amount: 500_0000000n, request_type: RequestType.Repay });
+    requests.push({
+      address: XLM,
+      amount: 25_0000000n,
+      request_type: RequestType.SupplyCollateral,
+    });
+    const balance = () => liquidationFeeBalance(helper as unknown as SorobanHelper, requests);
+    expect(await balance()).toBe(0);
+    balances.set(XLM, 575_0000002n + 3_450_120_001n);
+    expect(await balance()).toBe(3_450_120_001);
+    balances.delete(XLM);
+    expect(await balance()).toBe(0);
+  });
+
   it('wraps the original requests in one bounded supply/withdraw pair per missing asset', async () => {
     const { retry, requests } = fixture();
     const op = xdr.Operation.fromXDR((await retry())!, 'base64');

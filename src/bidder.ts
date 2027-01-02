@@ -6,6 +6,7 @@ import { AuctioneerDatabase, AuctionType } from './utils/db.js';
 import { logger } from './utils/logger.js';
 import { readEvent } from './utils/messages.js';
 import { SorobanHelper } from './utils/soroban_helper.js';
+import { useRpc } from './utils/rpc_source.js';
 
 export interface OngoingAuction {
   auctionType: AuctionType;
@@ -17,22 +18,29 @@ async function main() {
   const db = AuctioneerDatabase.connect();
   const submissionQueue = new BidderSubmitter(db);
   const monitor = new LiquidationMonitor();
-  submissionQueue.recoverPendingLiquidations();
-  submissionQueue.recoverPendingClaims();
+  let initialized = false;
 
   process.on('message', async (message: any) => {
+    if (message?.type === 'rpc') {
+      useRpc(message.index);
+      if (!initialized) {
+        initialized = true;
+        submissionQueue.recoverPendingLiquidations();
+        submissionQueue.recoverPendingClaims();
+      }
+      return;
+    }
     let appEvent = readEvent(message);
     if (appEvent) {
       try {
         submissionQueue.recoverPendingClaims();
         const timer = Date.now();
         logger.info(`Processing: ${message?.data}`);
-        const sorobanHelper = new SorobanHelper();
-        const eventHandler = new BidderHandler(db, submissionQueue, sorobanHelper, monitor);
+        const eventHandler = new BidderHandler(db, submissionQueue, monitor);
         let latestLedger =
           appEvent.type === EventType.LEDGER
             ? appEvent.ledger
-            : await sorobanHelper.loadLatestLedger();
+            : await new SorobanHelper().loadLatestLedger();
         db.setStatusEntry({ name: 'bidder', latest_ledger: latestLedger });
         await eventHandler.processEvent(appEvent);
         logger.info(

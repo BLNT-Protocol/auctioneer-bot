@@ -71,6 +71,13 @@ describe('atomic auction filler', () => {
     await expect(loadAndValidateAuctionFiller(helper)).resolves.toEqual(config);
     expect(helper.simContractCall).toHaveBeenCalledTimes(1);
     expect(helper.simContractCall).toHaveBeenCalledWith(FILLER, 'get_owner', []);
+
+    const other = new SorobanHelper() as jest.Mocked<SorobanHelper>;
+    other.simContractCall.mockResolvedValue(undefined);
+    await expect(loadAndValidateAuctionFiller(other)).rejects.toThrow(
+      'Unable to load auction filler owner'
+    );
+    expect(other.simContractCall).toHaveBeenCalledTimes(1);
   });
 
   it('plans every canonical interest tier and protocol-fee BLNT from USDC', async () => {
