@@ -36,12 +36,11 @@ async function main() {
         submissionQueue.recoverPendingClaims();
         const timer = Date.now();
         logger.info(`Processing: ${message?.data}`);
-        const sorobanHelper = SorobanHelper.forObservation();
-        const eventHandler = new BidderHandler(db, submissionQueue, sorobanHelper, monitor);
+        const eventHandler = new BidderHandler(db, submissionQueue, monitor);
         let latestLedger =
           appEvent.type === EventType.LEDGER
             ? appEvent.ledger
-            : await sorobanHelper.loadLatestLedger();
+            : await new SorobanHelper().loadLatestLedger();
         db.setStatusEntry({ name: 'bidder', latest_ledger: latestLedger });
         await eventHandler.processEvent(appEvent);
         logger.info(

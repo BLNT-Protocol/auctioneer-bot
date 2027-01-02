@@ -293,7 +293,7 @@ describe('RPC selection', () => {
       );
     });
 
-    it('rechecks an empty backup lookup on the primary before deleting a tracked auction', async () => {
+    it('uses a backup for monitoring and the primary for scheduling and removing a missing auction', async () => {
       const { latest, source } = fixture();
       latest
         .mockResolvedValueOnce(head(100))
@@ -324,12 +324,14 @@ describe('RPC selection', () => {
         db.setAuctionEntry(auctionEntry);
         const submitter = new BidderSubmitter(db);
         const queue = jest.spyOn(submitter, 'addSubmission').mockImplementation(() => {});
-        const handler = new BidderHandler(db, submitter, SorobanHelper.forObservation());
+        const handler = new BidderHandler(db, submitter);
         await handler.processEvent({ type: EventType.LEDGER, timestamp: Date.now(), ledger: 101 });
         expect(db.getAuctionEntry(pool, user, AuctionType.Liquidation)).toEqual(auctionEntry);
         expect(queue).toHaveBeenCalledWith({ type: BidderSubmissionType.BID, auctionEntry }, 0);
         expect(entries.mock.contexts[0]).toHaveProperty('serverURL.origin', 'https://two.example');
+        expect(entries.mock.contexts[1]).toHaveProperty('serverURL.origin', APP_CONFIG.rpcURL);
         await submitter.submit(queue.mock.calls[0][0]);
+        expect(entries).toHaveBeenCalledTimes(3);
         expect(entries.mock.contexts.at(-1)).toHaveProperty('serverURL.origin', APP_CONFIG.rpcURL);
         expect(db.getAuctionEntry(pool, user, AuctionType.Liquidation)).toBeUndefined();
         expect(simulate).not.toHaveBeenCalled();

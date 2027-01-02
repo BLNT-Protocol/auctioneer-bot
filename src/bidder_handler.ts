@@ -12,20 +12,11 @@ import { getNotificationLevelForAuction, sendNotification } from './utils/notifi
 import { SorobanHelper } from './utils/soroban_helper.js';
 
 export class BidderHandler {
-  private db: AuctioneerDatabase;
-  private submissionQueue: BidderSubmitter;
-  private sorobanHelper: SorobanHelper;
-
   constructor(
-    db: AuctioneerDatabase,
-    submissionQueue: BidderSubmitter,
-    sorobanHelper: SorobanHelper,
+    private readonly db: AuctioneerDatabase,
+    private readonly submissionQueue: BidderSubmitter,
     private readonly monitor = new LiquidationMonitor()
-  ) {
-    this.db = db;
-    this.submissionQueue = submissionQueue;
-    this.sorobanHelper = sorobanHelper;
-  }
+  ) {}
 
   // @dev: No retry / deadletter is implemented here as the only events processed
   // by the bidder do not need to be retried.
@@ -38,8 +29,11 @@ export class BidderHandler {
           this.submissionQueue.recoverPendingLiquidations();
           const auctions = this.db.getAllAuctionEntries();
           // Check queued and deferred jobs too. Monitoring never delays a bid.
-          this.monitor.observe(auctions, appEvent.ledger, this.sorobanHelper);
+          this.monitor.observe(auctions, appEvent.ledger, SorobanHelper.forObservation());
 
+          // A quote decides whether the signer ever sees this auction. Keep
+          // all scheduling inputs and their per-ledger caches on the primary.
+          const pricing = new SorobanHelper();
           for (let auctionEntry of auctions) {
             try {
               if (
@@ -80,29 +74,17 @@ export class BidderHandler {
               const ledgersToFill = auctionEntry.fill_block - nextLedger;
               if (auctionEntry.fill_block === 0 || ledgersToFill <= 5 || ledgersToFill % 10 === 0) {
                 // recalculate the auction
-                const auction = await this.sorobanHelper.loadAuction(
+                const auction = await pricing.loadAuction(
                   auctionEntry.pool_id,
                   auctionEntry.user_id,
                   auctionEntry.auction_type
                 );
                 if (auction === undefined) {
-                  // A backup's empty read cannot remove an auction discovered
-                  // on the primary. The submitter rechecks the tracked instance.
-                  if (this.sorobanHelper.network.rpc !== APP_CONFIG.rpcURL) {
-                    this.submissionQueue.addSubmission(
-                      { type: BidderSubmissionType.BID, auctionEntry },
-                      0
-                    );
-                    continue;
-                  }
-                  logger.info(
-                    `Auction not found. Assuming auction was deleted or filled. Deleting auction: ${stringify(auctionEntry)}`
-                  );
-                  this.db.deleteAuctionEntry(
-                    auctionEntry.pool_id,
-                    auctionEntry.user_id,
-                    auctionEntry.auction_type,
-                    auctionEntry.start_block
+                  // The submitter checks that the primary has caught up to
+                  // creation before removing a missing auction instance.
+                  this.submissionQueue.addSubmission(
+                    { type: BidderSubmissionType.BID, auctionEntry },
+                    0
                   );
                   continue;
                 }
@@ -110,7 +92,7 @@ export class BidderHandler {
                   poolConfig,
                   auction,
                   nextLedger,
-                  this.sorobanHelper,
+                  pricing,
                   this.db
                 );
                 const logMessage =
