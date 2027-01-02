@@ -207,7 +207,7 @@ describe('bid_token', () => {
   describe('acquireTierToken', () => {
     it('does nothing if the filler holds enough of the token', async () => {
       balances.set(BLNT_USDC_LP, 100_0000000n);
-      await acquireTierToken(BLNT_USDC_LP, 100_0000000n, mockPoolOracle, db, sorobanHelper);
+      await acquireTierToken(BLNT_USDC_LP, 100_0000000n, 4 / 60, mockPoolOracle, db, sorobanHelper);
       expect(sorobanHelper.submitTransaction).not.toHaveBeenCalled();
       expect(sorobanHelper.submitClassicTransaction).not.toHaveBeenCalled();
     });
@@ -215,7 +215,7 @@ describe('bid_token', () => {
     it('throws if the filler does not hold enough USDC', async () => {
       balances.set(USDC, 10_0000000n);
       await expect(
-        acquireTierToken(USDC, 20_0000000n, mockPoolOracle, db, sorobanHelper)
+        acquireTierToken(USDC, 20_0000000n, 1, mockPoolOracle, db, sorobanHelper)
       ).rejects.toThrow('Insufficient USDC to bid');
     });
 
@@ -223,7 +223,7 @@ describe('bid_token', () => {
       balances.set(BLNT_USDC_LP, 40_0000000n);
       sorobanHelper.simCometDepositTokenIn.mockResolvedValue(4_0000000n);
 
-      await acquireTierToken(BLNT_USDC_LP, 100_0000000n, mockPoolOracle, db, sorobanHelper);
+      await acquireTierToken(BLNT_USDC_LP, 100_0000000n, 4 / 60, mockPoolOracle, db, sorobanHelper);
 
       expect(sorobanHelper.simCometDepositTokenIn).toHaveBeenCalledWith(
         BLNT_USDC_LP,
@@ -243,7 +243,14 @@ describe('bid_token', () => {
       balances.set(XLM, 60_0000000n);
       sorobanHelper.simCometDepositTokenIn.mockResolvedValue(38_0000000n);
 
-      await acquireTierToken(BLNT_XLM_LP, 100_0000000n, mockPoolOracle, db, sorobanHelper);
+      await acquireTierToken(
+        BLNT_XLM_LP,
+        100_0000000n,
+        0.38 * xlmPrice * 1.01,
+        mockPoolOracle,
+        db,
+        sorobanHelper
+      );
 
       // max XLM in = 38 * 1.01 = 38.38, available = 10
       expect(sorobanHelper.submitClassicTransaction).toHaveBeenCalledTimes(1);
@@ -268,7 +275,7 @@ describe('bid_token', () => {
 
     it('buys the XLM shortfall for an XLM tier', async () => {
       balances.set(XLM, 70_0000000n);
-      await acquireTierToken(XLM, 100_0000000n, mockPoolOracle, db, sorobanHelper);
+      await acquireTierToken(XLM, 100_0000000n, xlmPrice * 1.01, mockPoolOracle, db, sorobanHelper);
 
       const payment = xdr.expectUnionVariant(
         sorobanHelper.submitClassicTransaction.mock.calls[0][0].body,
@@ -277,6 +284,80 @@ describe('bid_token', () => {
       // 20 XLM available after the reserve
       expect(payment.destAmount.toString()).toEqual('800000000');
       expect(sorobanHelper.submitTransaction).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('acquireTierToken cost limit', () => {
+    it('does not mint a USDC comet LP once its price moves past the quote', async () => {
+      // quoted at 6 USDC for the 100 LP tokens, with 1% slippage
+      sorobanHelper.simCometDepositTokenIn.mockResolvedValue(6_0700000n);
+      await expect(
+        acquireTierToken(BLNT_USDC_LP, 100_0000000n, 0.06, mockPoolOracle, db, sorobanHelper)
+      ).rejects.toThrow('exceeds the quote');
+      expect(sorobanHelper.submitTransaction).not.toHaveBeenCalled();
+    });
+
+    it('caps the deposit at the quote plus slippage when the price moves within it', async () => {
+      sorobanHelper.simCometDepositTokenIn.mockResolvedValue(6_0300000n);
+      await acquireTierToken(BLNT_USDC_LP, 100_0000000n, 0.06, mockPoolOracle, db, sorobanHelper);
+      const deposit = decodeInvoke(sorobanHelper.submitTransaction.mock.calls[0][0]);
+      // 6.06 plus the rounding allowance, rather than 6.03 * 1.01
+      expect(deposit.args[2]).toBeGreaterThanOrEqual(6_0600000n);
+      expect(deposit.args[2]).toBeLessThanOrEqual(6_0600100n);
+    });
+
+    it('only allows the cost of the shortfall when the filler holds some of the token', async () => {
+      balances.set(BLNT_USDC_LP, 90_0000000n);
+      // under the 6 USDC quoted for the full bid, but 10 LP tokens were quoted at 0.6
+      sorobanHelper.simCometDepositTokenIn.mockResolvedValue(3_0000000n);
+      await expect(
+        acquireTierToken(BLNT_USDC_LP, 100_0000000n, 0.06, mockPoolOracle, db, sorobanHelper)
+      ).rejects.toThrow('exceeds the quote');
+      expect(sorobanHelper.submitTransaction).not.toHaveBeenCalled();
+    });
+
+    it('does not buy XLM for an XLM comet LP once its price moves past the quote', async () => {
+      const unitCost = 0.38 * xlmPrice * 1.01;
+      sorobanHelper.simCometDepositTokenIn.mockResolvedValue(39_0000000n);
+      await expect(
+        acquireTierToken(BLNT_XLM_LP, 100_0000000n, unitCost, mockPoolOracle, db, sorobanHelper)
+      ).rejects.toThrow('exceeds the quote');
+      expect(sorobanHelper.submitClassicTransaction).not.toHaveBeenCalled();
+      expect(sorobanHelper.submitTransaction).not.toHaveBeenCalled();
+    });
+
+    it('caps the XLM purchase for an XLM comet LP', async () => {
+      const unitCost = 0.38 * xlmPrice * 1.01;
+      sorobanHelper.simCometDepositTokenIn.mockResolvedValue(38_5000000n);
+      await acquireTierToken(
+        BLNT_XLM_LP,
+        100_0000000n,
+        unitCost,
+        mockPoolOracle,
+        db,
+        sorobanHelper
+      );
+      const payment = xdr.expectUnionVariant(
+        sorobanHelper.submitClassicTransaction.mock.calls[0][0].body,
+        'pathPaymentStrictReceive'
+      ).pathPaymentStrictReceiveOp;
+      const maxCost = (100 * unitCost * 1.01 + 0.00001) * 1e7;
+      expect(Number(payment.sendMax.toString())).toBeLessThanOrEqual(maxCost + 1);
+      expect(Number(payment.sendMax.toString())).toBeGreaterThan(maxCost - 2);
+    });
+
+    it('does not buy XLM for an XLM tier above the quote', async () => {
+      await expect(
+        acquireTierToken(XLM, 100_0000000n, xlmPrice * 0.9, mockPoolOracle, db, sorobanHelper)
+      ).rejects.toThrow('exceeds the quote');
+      expect(sorobanHelper.submitClassicTransaction).not.toHaveBeenCalled();
+    });
+
+    it('acquires a dust shortfall despite rounding', async () => {
+      balances.set(BLNT_USDC_LP, 99_9999999n);
+      sorobanHelper.simCometDepositTokenIn.mockResolvedValue(2n);
+      await acquireTierToken(BLNT_USDC_LP, 100_0000000n, 0.06, mockPoolOracle, db, sorobanHelper);
+      expect(sorobanHelper.submitTransaction).toHaveBeenCalledTimes(1);
     });
   });
 
@@ -318,14 +399,107 @@ describe('bid_token', () => {
         block: 1000,
       });
 
-      // 250 blocks in, the bid has decayed to 75%
-      await prepareInterestBid(POOL, auction, 100, 1250, sorobanHelper, db);
+      // simulated 249 blocks in, when the bid has decayed to 75.5%
+      await prepareInterestBid(POOL, auction, 100, 1250, 100, sorobanHelper, db);
 
-      const expectedBid = 75_0000000n + 75_0000000n / 1000n + 1n;
+      const expectedBid = 75_5000000n + 75_5000000n / 1000n + 1n;
       expect(sorobanHelper.loadPoolOracle).toHaveBeenCalledWith(POOL);
       const approve = decodeInvoke(sorobanHelper.submitTransaction.mock.calls[0][0]);
       expect(approve.fn).toEqual('approve');
       expect(approve.args[2]).toEqual(expectedBid);
+    });
+
+    // a fixed percentage buffer is not enough late in an auction, as the decay per ledger is
+    // constant but the remaining bid shrinks
+    it.each([235, 300, 350, 399])(
+      'approves enough to simulate the fill %i blocks in, even if it moves earlier',
+      async (delay) => {
+        sorobanHelper.loadLatestLedger.mockResolvedValue(1100);
+        sorobanHelper.loadAllowance.mockResolvedValue({ amount: 0n, expiration_ledger: 0 });
+        balances.set(BLNT_USDC_LP, 1000_0000000n);
+        const auction = new Auction(BACKSTOP, AuctionType.Interest, {
+          bid: new Map([[BLNT_USDC_LP, 692_9074040n]]),
+          lot: new Map([[XLM, 500_0000000n]]),
+          block: 1000,
+        });
+        const bidAt = (ledger: number) =>
+          auction.scale(ledger, 100)[0].data.bid.get(BLNT_USDC_LP) as bigint;
+
+        await prepareInterestBid(POOL, auction, 100, 1000 + delay, 100, sorobanHelper, db, 2);
+
+        const approved = decodeInvoke(sorobanHelper.submitTransaction.mock.calls[0][0]).args[2];
+        expect(approved).toBeGreaterThanOrEqual(bidAt(1000 + delay - 1));
+
+        // the target moves two ledgers earlier - the bid must not need another approval
+        sorobanHelper.submitTransaction.mockClear();
+        sorobanHelper.loadAllowance.mockResolvedValue({
+          amount: approved,
+          expiration_ledger: 2100,
+        });
+        await prepareInterestBid(POOL, auction, 100, 1000 + delay - 2, 100, sorobanHelper, db);
+        expect(approved).toBeGreaterThanOrEqual(bidAt(1000 + delay - 3));
+        expect(sorobanHelper.submitTransaction).not.toHaveBeenCalled();
+      }
+    );
+
+    it('only acquires the simulated bid, not the approval lead', async () => {
+      sorobanHelper.loadLatestLedger.mockResolvedValue(1100);
+      sorobanHelper.loadAllowance.mockResolvedValue({ amount: 0n, expiration_ledger: 0 });
+      // exactly the buffered bid 249 blocks in
+      balances.set(USDC, 75_5000000n + 75_5000000n / 1000n + 1n);
+      const auction = new Auction(BACKSTOP, AuctionType.Interest, {
+        bid: new Map([[USDC, 100_0000000n]]),
+        lot: new Map([[XLM, 500_0000000n]]),
+        block: 1000,
+      });
+
+      await prepareInterestBid(POOL, auction, 100, 1250, 100, sorobanHelper, db, 2);
+
+      // approved for the bid 247 blocks in
+      const approve = decodeInvoke(sorobanHelper.submitTransaction.mock.calls[0][0]);
+      expect(approve.args[2]).toEqual(76_5000000n + 76_5000000n / 1000n + 1n);
+    });
+
+    it('does not scale to before the auction starts', async () => {
+      sorobanHelper.loadLatestLedger.mockResolvedValue(1000);
+      sorobanHelper.loadAllowance.mockResolvedValue({ amount: 0n, expiration_ledger: 0 });
+      balances.set(USDC, 1000_0000000n);
+      const auction = new Auction(BACKSTOP, AuctionType.Interest, {
+        bid: new Map([[USDC, 100_0000000n]]),
+        lot: new Map([[XLM, 500_0000000n]]),
+        block: 1000,
+      });
+
+      await prepareInterestBid(POOL, auction, 100, 1000, 100, sorobanHelper, db, 2);
+
+      const approve = decodeInvoke(sorobanHelper.submitTransaction.mock.calls[0][0]);
+      expect(approve.args[2]).toEqual(100_0000000n + 100_0000000n / 1000n + 1n);
+    });
+
+    it.each([
+      [3_0000000n, true],
+      [3_1000000n, false],
+    ])('limits the spend to the decayed share of the quote (deposit %s)', async (depositIn, ok) => {
+      sorobanHelper.loadLatestLedger.mockResolvedValue(1250);
+      sorobanHelper.loadAllowance.mockResolvedValue({ amount: 0n, expiration_ledger: 0 });
+      sorobanHelper.simCometDepositTokenIn.mockResolvedValue(depositIn);
+      const auction = new Auction(BACKSTOP, AuctionType.Interest, {
+        bid: new Map([[BLNT_USDC_LP, 100_0000000n]]),
+        lot: new Map([[XLM, 500_0000000n]]),
+        block: 1000,
+      });
+
+      // the bid decayed to 50.5% at the simulated ledger, so its share of the quote is 3.03 USDC
+      const prepared = prepareInterestBid(POOL, auction, 100, 1300, 6, sorobanHelper, db);
+
+      if (ok) {
+        await prepared;
+        // mint and approve
+        expect(sorobanHelper.submitTransaction).toHaveBeenCalledTimes(2);
+      } else {
+        await expect(prepared).rejects.toThrow('exceeds the quote');
+        expect(sorobanHelper.submitTransaction).not.toHaveBeenCalled();
+      }
     });
 
     it('does not submit anything if the filler is ready', async () => {
@@ -341,7 +515,7 @@ describe('bid_token', () => {
         block: 1000,
       });
 
-      await prepareInterestBid(POOL, auction, 100, 1100, sorobanHelper, db);
+      await prepareInterestBid(POOL, auction, 100, 1100, 100, sorobanHelper, db);
 
       expect(sorobanHelper.submitTransaction).not.toHaveBeenCalled();
       expect(sorobanHelper.submitClassicTransaction).not.toHaveBeenCalled();

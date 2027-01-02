@@ -7,7 +7,7 @@ import {
   Request,
   RequestType,
 } from '@blnt-protocol/blnt-sdk';
-import { valueTierTokenBid, valueTierTokenLot } from './bid_token.js';
+import { bufferedInterestBid, valueTierTokenBid, valueTierTokenLot } from './bid_token.js';
 import { getFillerAvailableBalances, getFillerProfitPct } from './filler.js';
 import { APP_CONFIG, PoolConfig } from './utils/config.js';
 import { AuctioneerDatabase } from './utils/db.js';
@@ -29,6 +29,9 @@ export interface AuctionFill {
   lotValue: number;
   // The expected bid value the filler will pay
   bidValue: number;
+  // The USDC cost quoted for the full, unscaled bid. Only set for interest auctions, where it limits
+  // what the filler may spend acquiring the bid token.
+  fullBidValue?: number;
   // The requests to fill the auction
   requests: Request[];
 }
@@ -68,6 +71,14 @@ export async function calculateAuctionFill(
 }
 
 /**
+ * Check if bid tokens the filler already holds are spent on the auction. The atomic auction filler
+ * always acquires the bid from USDC, so held tokens only count for interest auctions without it.
+ */
+function usesHeldBidTokens(auction: Auction): boolean {
+  return auction.type === AuctionType.Interest && APP_CONFIG.auctionFillerAddress === undefined;
+}
+
+/**
  * Calculate the block fill and fill percent for a given auction.
  *
  * @param poolConfig - The pool configuration to calculate the block fill for
@@ -100,6 +111,9 @@ export async function calculateBlockFillAndPercent(
     case AuctionType.Interest:
     case PROTOCOL_FEE_AUCTION:
       relevant_assets.push(APP_CONFIG.usdcAddress);
+      if (usesHeldBidTokens(auction)) {
+        relevant_assets.push(...Array.from(auction.data.bid.keys()));
+      }
       break;
     case AuctionType.BadDebt:
       relevant_assets.push(...Array.from(auction.data.bid.keys()));
@@ -143,7 +157,18 @@ export async function calculateBlockFillAndPercent(
   // filler waits until they can fully fill the interest auction
   if (auction.type === AuctionType.Interest || auction.type === PROTOCOL_FEE_AUCTION) {
     const usdcBalance = FixedMath.toFloat(fillerBalances.get(APP_CONFIG.usdcAddress) ?? 0n, 7);
-    const usdcMaxIn = auctionValue.bidValue * bidScalar * 1.01; // allow for 1% slippage from mint price
+    let purchaseScalar = bidScalar;
+    if (usesHeldBidTokens(auction)) {
+      // A direct USDC bid is already covered by usdcBalance. For other tier tokens,
+      // subtract inventory in base units before estimating the cost of the shortfall.
+      const [token, fullBid] = auction.data.bid.entries().next().value ?? [];
+      if (token && token !== APP_CONFIG.usdcAddress && fullBid > 0n) {
+        const required = bufferedInterestBid(auction, fillPercent, scaledAuction.scaleBlock);
+        const shortfall = (required.get(token) ?? 0n) - (fillerBalances.get(token) ?? 0n);
+        purchaseScalar = shortfall > 0n ? Number(shortfall) / Number(fullBid) : 0;
+      }
+    }
+    const usdcMaxIn = auctionValue.bidValue * purchaseScalar * 1.01; // allow for 1% slippage
     if (usdcMaxIn > usdcBalance) {
       const additionalUsdcNeeded = usdcMaxIn - usdcBalance;
       const usdcStepSize = auctionValue.bidValue / 200;
@@ -359,6 +384,7 @@ export async function calculateBlockFillAndPercent(
     requests,
     lotValue: lotValue * lotScalar * (fillPercent / 100),
     bidValue: bidValue * bidScalar * (fillPercent / 100),
+    ...(auction.type === AuctionType.Interest ? { fullBidValue: bidValue } : {}),
   };
 }
 

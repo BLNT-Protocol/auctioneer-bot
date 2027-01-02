@@ -41,11 +41,15 @@ import {
 import { SorobanHelper, SubmitTransactionOptions } from './utils/soroban_helper.js';
 import { SubmissionQueue } from './utils/submission_queue.js';
 
-export type BidderSubmission = AuctionBid | FillerUnwind;
+// ledgers the planned fill block can move earlier before the bid needs a new approval
+const APPROVAL_LEAD_LEDGERS = 2;
+
+export type BidderSubmission = AuctionBid | FillerUnwind | InterestBidPrep;
 
 export enum BidderSubmissionType {
   BID = 'bid',
   UNWIND = 'unwind',
+  PREPARE = 'prepare',
 }
 
 export interface BaseBidderSubmission {
@@ -57,6 +61,22 @@ export interface AuctionBid extends BaseBidderSubmission {
   auctionEntry: AuctionEntry;
   reconcileOnly?: boolean;
   expiredLedger?: number;
+}
+
+/**
+ * Acquire the bid token and approve the backstop for an interest auction ahead of its fill block,
+ * so the fill transaction is not delayed by preparation transactions. Only used for the non-atomic
+ * interest auction path (no auctionFillerAddress).
+ */
+export interface InterestBidPrep extends BaseBidderSubmission {
+  type: BidderSubmissionType.PREPARE;
+  auctionEntry: AuctionEntry;
+  // The ledger the bot plans to fill the auction at
+  fillBlock: number;
+  // The percent of the auction the bot plans to fill
+  percent: number;
+  // The USDC cost quoted for the full, unscaled bid when the preparation was queued
+  fullBidValue: number;
 }
 
 export interface FillerUnwind extends BaseBidderSubmission {
@@ -140,6 +160,19 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
       }
       return false;
     });
+  }
+
+  /**
+   * Returns true if a bid preparation for the auction entry is already in the submission queue
+   * @param auctionEntry - The auction entry to check
+   */
+  containsPrepare(auctionEntry: AuctionEntry): boolean {
+    const key = auctionKey(auctionEntry);
+    return this.submissions.some(
+      ({ submission }) =>
+        submission.type === BidderSubmissionType.PREPARE &&
+        auctionKey(submission.auctionEntry) === key
+    );
   }
 
   private containsPendingClaim(id: string): boolean {
@@ -413,11 +446,32 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
         return this.submitBid(sorobanHelper, submission);
       case BidderSubmissionType.UNWIND:
         return this.submitUnwind(sorobanHelper, submission);
+      case BidderSubmissionType.PREPARE:
+        return this.submitPrepare(sorobanHelper, submission);
       default:
         logger.error(`Invalid submission type: ${stringify(submission)}`);
         // consume the submission
         return true;
     }
+  }
+
+  private async loadQueuedAuction(sorobanHelper: SorobanHelper, entry: AuctionEntry) {
+    const auction = await sorobanHelper.loadAuction(
+      entry.pool_id,
+      entry.user_id,
+      entry.auction_type
+    );
+    // An interest tier can rotate while a preparation or fill waits in the queue.
+    // Only the original auction may use this quote, and both sides must still be supported.
+    if (
+      entry.auction_type === AuctionType.Interest &&
+      (!auction ||
+        auction.data.block !== entry.start_block ||
+        !canFillerBid(entry.pool_id, auction.data))
+    ) {
+      return undefined;
+    }
+    return auction;
   }
 
   async submitBid(sorobanHelper: SorobanHelper, auctionBid: AuctionBid): Promise<boolean> {
@@ -460,11 +514,7 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
       // auction as deleted, including after a primary restart.
       if (entry.start_block > nextLedger) return true;
 
-      const auction = await sorobanHelper.loadAuction(
-        entry.pool_id,
-        entry.user_id,
-        entry.auction_type
-      );
+      const auction = await this.loadQueuedAuction(sorobanHelper, entry);
 
       if (auction?.data.block !== entry.start_block) {
         // Discard only the queued instance. A replacement may already be tracked.
@@ -556,6 +606,7 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
             auction,
             fill.percent,
             nextLedger,
+            fill.fullBidValue ?? 0,
             sorobanHelper,
             this.db
           );
@@ -716,6 +767,82 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
     }
   }
 
+  async submitPrepare(sorobanHelper: SorobanHelper, prep: InterestBidPrep): Promise<boolean> {
+    try {
+      if (
+        prep.auctionEntry.auction_type !== AuctionType.Interest ||
+        APP_CONFIG.auctionFillerAddress !== undefined
+      ) {
+        return true;
+      }
+      const currLedger = await sorobanHelper.loadLatestLedger();
+      if (currLedger + 1 >= prep.fillBlock) {
+        // too late to prepare ahead of the fill - the bid submission prepares itself
+        return true;
+      }
+      const auction = await this.loadQueuedAuction(sorobanHelper, prep.auctionEntry);
+      const poolConfig = APP_CONFIG.pools.find((p) => p.poolAddress === prep.auctionEntry.pool_id);
+      if (auction === undefined || poolConfig === undefined) {
+        return true;
+      }
+      // Acquiring the bid token can't be undone, so reprice the auction first. If it got worse since
+      // it was queued, leave it for the bidder handler to quote again.
+      const fill = await calculateAuctionFill(
+        poolConfig,
+        auction,
+        currLedger + 1,
+        sorobanHelper,
+        this.db
+      );
+      const fullBidValue = fill.fullBidValue ?? 0;
+      if (
+        fill.block > prep.fillBlock ||
+        fullBidValue > prep.fullBidValue * (1 + APP_CONFIG.slippage)
+      ) {
+        logger.warn(
+          `Skipping interest auction bid preparation, the quote is worse than when it was queued\n` +
+            `Pool: ${prep.auctionEntry.pool_id}\n` +
+            `User: ${prep.auctionEntry.user_id}\n` +
+            `Fill block: ${prep.fillBlock} -> ${fill.block}\n` +
+            `Full bid value: ${prep.fullBidValue} -> ${fullBidValue}`
+        );
+        return true;
+      }
+      if (currLedger + 1 >= fill.block) {
+        // the fill moved earlier and is now due - the bid submission prepares itself
+        return true;
+      }
+      logger.info(
+        `Preparing interest auction bid ahead of fill block ${fill.block} (current ledger ${currLedger})\n` +
+          `Pool: ${prep.auctionEntry.pool_id}\n` +
+          `User: ${prep.auctionEntry.user_id}`
+      );
+      // The bid amount does not increase over time, so preparing for the planned fill block
+      // covers any later fill. The approval lead also covers small moves to an earlier block.
+      await prepareInterestBid(
+        prep.auctionEntry.pool_id,
+        auction,
+        fill.percent,
+        fill.block,
+        // never accept a higher cost than the one the preparation was queued with
+        Math.min(prep.fullBidValue, fullBidValue),
+        sorobanHelper,
+        this.db,
+        APPROVAL_LEAD_LEDGERS
+      );
+      return true;
+    } catch (e: any) {
+      logger.error(
+        `Error preparing interest auction bid\n` +
+          `Pool: ${prep.auctionEntry.pool_id}\n` +
+          `User: ${prep.auctionEntry.user_id}\n` +
+          `Error: ${stringify(serializeError(e))}`,
+        e
+      );
+      return false;
+    }
+  }
+
   async submitUnwind(sorobanHelper: SorobanHelper, fillerUnwind: FillerUnwind): Promise<boolean> {
     logger.info(
       `Submitting unwind for filler ${APP_CONFIG.fillerKeypair.publicKey()} for auction type ${auctionTypeName(fillerUnwind.filledAuction.type)} in pool ${fillerUnwind.poolId}`
@@ -851,6 +978,15 @@ export class BidderSubmitter extends SubmissionQueue<BidderSubmission> {
           `Filler: ${APP_CONFIG.fillerKeypair.publicKey()}\n` +
           `Pool: ${submission.poolId}`;
         break;
+      case BidderSubmissionType.PREPARE:
+        // the bid submission retries preparation at fill time
+        logger.warn(
+          `Dropped interest auction bid preparation\n` +
+            `Pool: ${submission.auctionEntry.pool_id}\n` +
+            `User: ${submission.auctionEntry.user_id}\n` +
+            `Fill Block: ${submission.fillBlock}`
+        );
+        return;
     }
     logger.error(logMessage);
     await sendNotification(logMessage, NotificationLevel.HIGH);
