@@ -18,6 +18,9 @@ export interface FeeBudget {
   profit?: { available: number; bps: number };
 }
 
+// Seconds.
+export const DEFAULT_MAX_PRICE_AGE = 300;
+
 export class FeeLimitError extends Error {}
 
 // The percentage applies only after all other costs. Keep the multiplication
@@ -66,6 +69,7 @@ export function auctionBudget(
   )
     throw new FeeLimitError('Invalid planned auction fill');
   const now = Math.floor(Date.now() / 1000);
+  const maxPriceAge = policy.maxPriceAge ?? DEFAULT_MAX_PRICE_AGE;
   // A collector update must not give the same asset two prices within a quote.
   const prices = new Map<string, number>();
   const price = (asset: string) => {
@@ -78,7 +82,7 @@ export function auctionBudget(
       timestamp === undefined ||
       !Number.isSafeInteger(timestamp) ||
       timestamp > now ||
-      now - timestamp > 300 ||
+      now - timestamp > maxPriceAge ||
       value === undefined ||
       !Number.isFinite(value) ||
       value <= 0

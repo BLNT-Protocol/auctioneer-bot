@@ -170,8 +170,18 @@ describe('validateAppConfig', () => {
       { ...valid, maxInclusionFee: 99 },
       { ...valid, maxTransactionFee: 4999 },
       { ...valid, maxTransactionFee: 2 ** 32 },
+      { ...valid, maxPriceAge: 0 },
+      { ...valid, maxPriceAge: -1 },
+      { ...valid, maxPriceAge: 300.5 },
+      { ...valid, maxPriceAge: '600' },
+      { ...valid, maxPriceAge: 3601 },
     ]) {
       expect(validateAppConfig({ ...buildConfig(), liquidationFees: fees })).toBe(false);
+    }
+    for (const maxPriceAge of [undefined, 1, 600, 3600]) {
+      expect(
+        validateAppConfig({ ...buildConfig(), liquidationFees: { ...valid, maxPriceAge } })
+      ).toBe(true);
     }
   });
 

@@ -53,6 +53,7 @@ export interface AuctionFees {
   maxInclusionFee: number;
   maxTransactionFee: number;
   maxAuctionFee?: number;
+  maxPriceAge?: number;
 }
 
 export interface AppConfig {
@@ -93,6 +94,7 @@ export interface AppConfig {
 }
 
 const DEFAULT_MAX_TRANSACTION_FEE = 1_000_000;
+const MAX_PRICE_AGE_LIMIT = 3600;
 let APP_CONFIG: AppConfig;
 if (process.env.NODE_ENV !== 'test') {
   APP_CONFIG = parse<AppConfig>(readFileSync('./data/config.json', 'utf-8'));
@@ -121,6 +123,8 @@ function validAuctionFees(fees: AuctionFees, globalCap: number): boolean {
     (fees.unwindFeeReserve === undefined || validFee(fees.unwindFeeReserve, 0)) &&
     (fees.maxAuctionFee === undefined ||
       validFee(fees.maxAuctionFee, fees.minInclusionFee ?? 100)) &&
+    (fees.maxPriceAge === undefined ||
+      (validFee(fees.maxPriceAge, 1) && fees.maxPriceAge <= MAX_PRICE_AGE_LIMIT)) &&
     validFee(fees.maxInclusionFee, 100) &&
     (fees.minInclusionFee === undefined ||
       (validFee(fees.minInclusionFee, 100) &&
